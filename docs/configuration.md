@@ -50,6 +50,12 @@ version = 17               # the Java version targeted; unset, read from pom.xml
 min_tokens = 100
 min_lines = 10
 
+# Opt-in near-duplicate detection (ADR-0042); off by default.
+[duplication.fuzzy]
+enabled = false                   # true adds fuzzy warnings/metrics; reports stay byte-identical when off
+min_similarity_bps = 8000         # 0..=10000 (basis points; 8000 = 80%)
+normalization = "identifiers_and_literals"  # or "identifiers", "literals", "none"
+
 [[gate.conditions]]
 metric = "new_bugs"        # fail when new_bugs > 0
 op = "gt"
@@ -70,6 +76,35 @@ threshold = 0
 rules still report there. For one line, use a suppression comment instead
 ([usage.md](usage.md#suppressing-findings)).
 
+### Fuzzy near-duplicates
+
+`[duplication.fuzzy]` ([ADR-0042](adr/0042-fuzzy-duplication.md)) is an
+opt-in deterministic pass over normalized tokens, reported as warnings
+(`fuzzy_duplications` in JSON, a separate section in text, and warning-level
+SARIF results with the original as a related location). It finds LLM-style
+near copies with renamed identifiers or changed literal values:
+
+- `normalization = "identifiers_and_literals"` (default) replaces identifier
+  names and literal values with category placeholders while keeping keywords,
+  operators, punctuation and structural tokens intact, and keeping string,
+  number, character, boolean, null, regex and symbol literals distinct.
+  `"identifiers"`, `"literals"` and `"none"` restrict normalization.
+- `min_similarity_bps` is the minimum verified normalized-token LCS ratio,
+  in basis points (`0..=10000`); entries report both the canonical integer
+  `similarity_bps` and the derived `similarity_percent`. `min_tokens` and
+  `min_lines` apply too.
+- Exact copies are still reported only as exact `duplications`: exact copy
+  spans are masked from fuzzy matching and exact-covered lines are subtracted
+  from the fuzzy metrics, while exact originals stay available as fuzzy
+  references (ADR-0042 has an example).
+- Candidate frequency, pairs, block size and verification work have
+  deterministic caps; hitting one adds a diagnostic warning.
+
+When fuzzy detection is disabled, reports are byte-identical to before: no
+`fuzzy_duplications`, no fuzzy metric keys, and a gate condition on a fuzzy
+metric is no data (or ignored for fewer than 20 new lines) with an explicit
+reason.
+
 ## Quality gates
 
 The default gate fails on new bugs, new vulnerabilities, coverage of new
@@ -86,6 +121,10 @@ Gate metrics: `files`, `lines`, `ncloc`, `functions`, `complexity`,
 `new_vulnerabilities`, `new_code_smells`, `new_blocker_issues`,
 `new_critical_issues`, `new_major_issues`, `new_debt_minutes`,
 `new_duplicated_lines`, `new_duplicated_lines_density` and `new_coverage`.
+When fuzzy detection is enabled, also `fuzzy_duplicated_lines`,
+`fuzzy_duplicated_lines_density`, `new_fuzzy_duplicated_lines` and
+`new_fuzzy_duplicated_lines_density` (no default gate condition uses them;
+add one to `[[gate.conditions]]` if fuzzy warnings should fail CI).
 For dependencies: `vulnerable_dependencies` and
 `severe_vulnerable_dependencies` (packages with a blocker or critical known
 vulnerability), and `new_vulnerable_dependencies` and
@@ -97,9 +136,12 @@ data only when checked against advisories. Each finding in the report's
 A condition on a metric with no data, such as coverage without a report, is
 shown as "no data" and does not fail the gate. Some conditions are "ignored"
 instead, with the reason, and don't fail it either: as in SonarQube, with
-fewer than 20 new lines, those on `new_coverage`, `new_duplicated_lines` and
-`new_duplicated_lines_density` (one uncovered line in a two-line change is
-50% coverage); and without advisory data, those on dependencies.
+fewer than 20 new lines, those on `new_coverage`, `new_duplicated_lines`,
+`new_duplicated_lines_density`, `new_fuzzy_duplicated_lines` and
+`new_fuzzy_duplicated_lines_density` (one uncovered line in a two-line
+change is 50% coverage); and without advisory data, those on dependencies.
+A disabled fuzzy detection makes the fuzzy metrics no data with the reason
+that fuzzy duplication detection is disabled.
 
 On a server, quality gates are managed in the web app, and the server's gate
 decides an uploaded analysis ([server.md](server.md#quality-gates)).

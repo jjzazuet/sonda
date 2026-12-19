@@ -714,9 +714,21 @@ fn scan_files(
         cfg.duplication.min_tokens,
         cfg.duplication.min_lines,
     );
+    let fuzzy = cfg.duplication.fuzzy.enabled.then(|| {
+        let result = duplication::detect_fuzzy(
+            &tokens,
+            &duplication,
+            cfg.duplication.min_tokens,
+            cfg.duplication.min_lines,
+            cfg.duplication.fuzzy.min_similarity_bps,
+        );
+        warnings.extend(result.warnings.iter().cloned());
+        result
+    });
     info!(
         tokens = tokens.iter().map(|t| t.len()).sum::<usize>(),
         blocks = duplication.blocks.len(),
+        fuzzy_blocks = fuzzy.as_ref().map_or(0, |f| f.blocks.len()),
         elapsed_ms = ms(started),
         "detected duplication"
     );
@@ -728,6 +740,7 @@ fn scan_files(
     Ok(ProjectAnalysis {
         files,
         duplication,
+        fuzzy,
         coverage,
         new_code,
         warnings,
@@ -2059,6 +2072,39 @@ mod tests {
             .to_vec()
     }
 
+    #[test]
+    fn fuzzy_reports_are_deterministic() {
+        let left = "def compute(items):\n    total = 0\n    count = 0\n    for value in items:\n        total += value * 2\n        count += 1\n        if value > 0:\n            total += value\n        else:\n            count -= 1\n    return total + count\n";
+        let right = "def calculate(values):\n    result = 0\n    seen = 0\n    for item in values:\n        result += item * 3\n        seen += 1\n        if item > 0:\n            result += item\n        else:\n            seen -= 1\n    return result + seen\n";
+        let shared = "function shared(a, b) {\n  if (a == b) { return a + b; }\n  for (let i = 0; i < a; i++) { b += i * 2; }\n  return b - a;\n}\n";
+        let files: Vec<(&str, Vec<u8>)> = vec![
+            ("src/a.js", shared.as_bytes().to_vec()),
+            ("src/b.js", shared.as_bytes().to_vec()),
+            ("py/left.py", left.as_bytes().to_vec()),
+            ("py/right.py", right.as_bytes().to_vec()),
+        ];
+        let mut cfg = Config::default();
+        cfg.duplication.min_tokens = 10;
+        cfg.duplication.min_lines = 3;
+        cfg.duplication.fuzzy.enabled = true;
+        let make = |order: &mut dyn Iterator<Item = &(&str, Vec<u8>)>| {
+            let dir = tempfile::tempdir().unwrap();
+            for (p, content) in order {
+                let full = dir.path().join(p);
+                std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+                std::fs::write(full, content).unwrap();
+            }
+            dir
+        };
+        let forward = make(&mut files.iter());
+        let backward = make(&mut files.iter().rev());
+        let a = render_all(forward.path(), &cfg, 1, false);
+        let b = render_all(backward.path(), &cfg, 4, true);
+        assert_eq!(a, b);
+        let json: serde_json::Value = serde_json::from_str(&a[1]).unwrap();
+        assert_eq!(json["fuzzy_duplications"].as_array().unwrap().len(), 1);
+    }
+
     /// Same project, files created in opposite orders, discovery results fed
     /// in opposite orders, 1 vs 4 threads: every report format must be
     /// byte-identical.
@@ -2084,6 +2130,7 @@ mod tests {
             duplication: crate::config::DuplicationConfig {
                 min_tokens: 20,
                 min_lines: 3,
+                ..Default::default()
             },
             ..Default::default()
         };

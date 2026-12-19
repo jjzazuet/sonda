@@ -146,6 +146,38 @@ impl Lang {
     }
 }
 
+/// The category a leaf token normalizes to for fuzzy duplication matching
+/// (ADR-0042). Keywords, operators, punctuation and structural tokens are
+/// not listed and stay as written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TokenClass {
+    Identifier,
+    String,
+    Number,
+    Char,
+    Boolean,
+    Null,
+    Regex,
+    Symbol,
+}
+
+impl TokenClass {
+    /// The fixed text whose hash replaces a normalized literal or identifier.
+    /// Each category is distinct, so a string never matches a number.
+    pub(crate) fn placeholder(self) -> &'static str {
+        match self {
+            TokenClass::Identifier => "<identifier>",
+            TokenClass::String => "<string>",
+            TokenClass::Number => "<number>",
+            TokenClass::Char => "<char>",
+            TokenClass::Boolean => "<boolean>",
+            TokenClass::Null => "<null>",
+            TokenClass::Regex => "<regex>",
+            TokenClass::Symbol => "<symbol>",
+        }
+    }
+}
+
 /// Per-language node kinds used by the structural checks and metrics.
 /// `if_statement`, `else_clause` and `elif_clause` are handled specially
 /// by the complexity walker and are not listed here.
@@ -196,6 +228,8 @@ pub(crate) struct Syntax {
     pub(crate) comments: &'static [&'static str],
     /// Subtrees left out of duplication detection (imports and the like).
     pub(crate) dup_ignore: &'static [&'static str],
+    /// Leaf token kinds that fuzzy matching normalizes, and their category.
+    pub(crate) token_kinds: &'static [(&'static str, TokenClass)],
 }
 
 static JS_SYNTAX: Syntax = Syntax {
@@ -227,6 +261,28 @@ static JS_SYNTAX: Syntax = Syntax {
     cases: &["switch_case"],
     comments: &["comment"],
     dup_ignore: &["import_statement"],
+    token_kinds: &[
+        ("identifier", TokenClass::Identifier),
+        ("property_identifier", TokenClass::Identifier),
+        ("private_property_identifier", TokenClass::Identifier),
+        ("shorthand_property_identifier", TokenClass::Identifier),
+        (
+            "shorthand_property_identifier_pattern",
+            TokenClass::Identifier,
+        ),
+        ("statement_identifier", TokenClass::Identifier),
+        ("type_identifier", TokenClass::Identifier),
+        ("string_fragment", TokenClass::String),
+        ("escape_sequence", TokenClass::String),
+        ("html_character_reference", TokenClass::String),
+        ("jsx_text", TokenClass::String),
+        ("number", TokenClass::Number),
+        ("true", TokenClass::Boolean),
+        ("false", TokenClass::Boolean),
+        ("null", TokenClass::Null),
+        ("regex_pattern", TokenClass::Regex),
+        ("regex_flags", TokenClass::Regex),
+    ],
 };
 
 static PYTHON_SYNTAX: Syntax = Syntax {
@@ -253,6 +309,17 @@ static PYTHON_SYNTAX: Syntax = Syntax {
         "import_statement",
         "import_from_statement",
         "future_import_statement",
+    ],
+    token_kinds: &[
+        ("identifier", TokenClass::Identifier),
+        ("string_content", TokenClass::String),
+        ("escape_sequence", TokenClass::String),
+        ("escape_interpolation", TokenClass::String),
+        ("integer", TokenClass::Number),
+        ("float", TokenClass::Number),
+        ("true", TokenClass::Boolean),
+        ("false", TokenClass::Boolean),
+        ("none", TokenClass::Null),
     ],
 };
 
@@ -283,6 +350,23 @@ static JAVA_SYNTAX: Syntax = Syntax {
     cases: &["switch_label"],
     comments: &["line_comment", "block_comment"],
     dup_ignore: &["import_declaration", "package_declaration"],
+    token_kinds: &[
+        ("identifier", TokenClass::Identifier),
+        ("type_identifier", TokenClass::Identifier),
+        ("string_fragment", TokenClass::String),
+        ("multiline_string_fragment", TokenClass::String),
+        ("escape_sequence", TokenClass::String),
+        ("decimal_integer_literal", TokenClass::Number),
+        ("hex_integer_literal", TokenClass::Number),
+        ("binary_integer_literal", TokenClass::Number),
+        ("octal_integer_literal", TokenClass::Number),
+        ("decimal_floating_point_literal", TokenClass::Number),
+        ("hex_floating_point_literal", TokenClass::Number),
+        ("character_literal", TokenClass::Char),
+        ("true", TokenClass::Boolean),
+        ("false", TokenClass::Boolean),
+        ("null_literal", TokenClass::Null),
+    ],
 };
 
 static C_SYNTAX: Syntax = Syntax {
@@ -309,6 +393,23 @@ static C_SYNTAX: Syntax = Syntax {
     cases: &["case_statement"],
     comments: &["comment"],
     dup_ignore: &["preproc_include"],
+    token_kinds: &[
+        ("identifier", TokenClass::Identifier),
+        ("field_identifier", TokenClass::Identifier),
+        ("type_identifier", TokenClass::Identifier),
+        ("namespace_identifier", TokenClass::Identifier),
+        ("statement_identifier", TokenClass::Identifier),
+        ("string_content", TokenClass::String),
+        ("raw_string_content", TokenClass::String),
+        ("raw_string_delimiter", TokenClass::String),
+        ("escape_sequence", TokenClass::String),
+        ("number_literal", TokenClass::Number),
+        ("character", TokenClass::Char),
+        ("true", TokenClass::Boolean),
+        ("false", TokenClass::Boolean),
+        ("null", TokenClass::Null),
+        ("nullptr", TokenClass::Null),
+    ],
 };
 
 static CSHARP_SYNTAX: Syntax = Syntax {
@@ -343,6 +444,21 @@ static CSHARP_SYNTAX: Syntax = Syntax {
     cases: &["switch_section", "switch_expression_arm"],
     comments: &["comment"],
     dup_ignore: &["using_directive", "extern_alias_directive"],
+    token_kinds: &[
+        ("identifier", TokenClass::Identifier),
+        ("string_content", TokenClass::String),
+        ("string_literal_content", TokenClass::String),
+        ("raw_string_content", TokenClass::String),
+        ("escape_sequence", TokenClass::String),
+        ("verbatim_string_literal", TokenClass::String),
+        ("integer_literal", TokenClass::Number),
+        ("real_literal", TokenClass::Number),
+        ("character_literal_content", TokenClass::Char),
+        ("true", TokenClass::Boolean),
+        ("false", TokenClass::Boolean),
+        ("boolean_literal", TokenClass::Boolean),
+        ("null_literal", TokenClass::Null),
+    ],
 };
 
 static RUST_SYNTAX: Syntax = Syntax {
@@ -361,6 +477,21 @@ static RUST_SYNTAX: Syntax = Syntax {
     cases: &["match_arm"],
     comments: &["line_comment", "block_comment"],
     dup_ignore: &["use_declaration", "extern_crate_declaration"],
+    token_kinds: &[
+        ("identifier", TokenClass::Identifier),
+        ("field_identifier", TokenClass::Identifier),
+        ("type_identifier", TokenClass::Identifier),
+        ("shorthand_field_identifier", TokenClass::Identifier),
+        ("metavariable", TokenClass::Identifier),
+        ("string_content", TokenClass::String),
+        ("escape_sequence", TokenClass::String),
+        ("integer_literal", TokenClass::Number),
+        ("float_literal", TokenClass::Number),
+        ("char_literal", TokenClass::Char),
+        ("true", TokenClass::Boolean),
+        ("false", TokenClass::Boolean),
+        ("boolean_literal", TokenClass::Boolean),
+    ],
 };
 
 static GO_SYNTAX: Syntax = Syntax {
@@ -383,6 +514,23 @@ static GO_SYNTAX: Syntax = Syntax {
     cases: &["expression_case", "type_case", "communication_case"],
     comments: &["comment"],
     dup_ignore: &["import_declaration", "package_clause"],
+    token_kinds: &[
+        ("identifier", TokenClass::Identifier),
+        ("field_identifier", TokenClass::Identifier),
+        ("package_identifier", TokenClass::Identifier),
+        ("type_identifier", TokenClass::Identifier),
+        ("label_name", TokenClass::Identifier),
+        ("interpreted_string_literal_content", TokenClass::String),
+        ("raw_string_literal_content", TokenClass::String),
+        ("escape_sequence", TokenClass::String),
+        ("int_literal", TokenClass::Number),
+        ("float_literal", TokenClass::Number),
+        ("imaginary_literal", TokenClass::Number),
+        ("rune_literal", TokenClass::Char),
+        ("true", TokenClass::Boolean),
+        ("false", TokenClass::Boolean),
+        ("nil", TokenClass::Null),
+    ],
 };
 
 static PHP_SYNTAX: Syntax = Syntax {
@@ -413,6 +561,16 @@ static PHP_SYNTAX: Syntax = Syntax {
     cases: &["case_statement", "match_conditional_expression"],
     comments: &["comment"],
     dup_ignore: &["namespace_use_declaration", "namespace_definition"],
+    token_kinds: &[
+        ("name", TokenClass::Identifier),
+        ("string_content", TokenClass::String),
+        ("nowdoc_string", TokenClass::String),
+        ("escape_sequence", TokenClass::String),
+        ("integer", TokenClass::Number),
+        ("float", TokenClass::Number),
+        ("boolean", TokenClass::Boolean),
+        ("null", TokenClass::Null),
+    ],
 };
 
 static RUBY_SYNTAX: Syntax = Syntax {
@@ -445,6 +603,26 @@ static RUBY_SYNTAX: Syntax = Syntax {
     cases: &["when", "in_clause"],
     comments: &["comment"],
     dup_ignore: &[],
+    token_kinds: &[
+        ("identifier", TokenClass::Identifier),
+        ("constant", TokenClass::Identifier),
+        ("instance_variable", TokenClass::Identifier),
+        ("class_variable", TokenClass::Identifier),
+        ("global_variable", TokenClass::Identifier),
+        ("string_content", TokenClass::String),
+        ("heredoc_content", TokenClass::String),
+        ("escape_sequence", TokenClass::String),
+        ("integer", TokenClass::Number),
+        ("float", TokenClass::Number),
+        ("rational", TokenClass::Number),
+        ("complex", TokenClass::Number),
+        ("character", TokenClass::Char),
+        ("true", TokenClass::Boolean),
+        ("false", TokenClass::Boolean),
+        ("nil", TokenClass::Null),
+        ("simple_symbol", TokenClass::Symbol),
+        ("hash_key_symbol", TokenClass::Symbol),
+    ],
 };
 
 #[cfg(test)]
@@ -487,14 +665,19 @@ mod tests {
                 .chain(syn.switches)
                 .chain(syn.cases)
                 .chain(syn.comments)
-                .chain(syn.dup_ignore);
+                .chain(syn.dup_ignore)
+                .chain(syn.token_kinds.iter().map(|(kind, _)| kind));
             // A kind missing from one dialect (e.g. lambda_expression in C) is fine
             // as long as at least one language sharing this table knows it.
             for kind in kinds {
                 let known = ALL
                     .iter()
                     .filter(|l| std::ptr::eq(l.syntax(), syn))
-                    .any(|l| l.grammar().id_for_node_kind(kind, true) != 0);
+                    .any(|l| {
+                        let grammar = l.grammar();
+                        grammar.id_for_node_kind(kind, true) != 0
+                            || grammar.id_for_node_kind(kind, false) != 0
+                    });
                 assert!(known, "{kind} unknown for {lang:?}");
             }
         }

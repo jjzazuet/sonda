@@ -26,7 +26,11 @@ pub const MIN_NEW_LINES: f64 = 20.0;
 pub fn ignored_on_small_changes(metric: Metric) -> bool {
     matches!(
         metric,
-        Metric::NewCoverage | Metric::NewDuplicatedLines | Metric::NewDuplicatedLinesDensity
+        Metric::NewCoverage
+            | Metric::NewDuplicatedLines
+            | Metric::NewDuplicatedLinesDensity
+            | Metric::NewFuzzyDuplicatedLines
+            | Metric::NewFuzzyDuplicatedLinesDensity
     )
 }
 
@@ -70,6 +74,12 @@ pub fn missing_because(metric: Metric, coverage: Option<f64>) -> Option<&'static
             "no coverage report (`sonda scan --coverage`), or none that covers the scanned files",
         ),
         Metric::NewCoverage => Some("the coverage report doesn't include the new lines"),
+        Metric::FuzzyDuplicatedLines
+        | Metric::FuzzyDuplicatedLinesDensity
+        | Metric::NewFuzzyDuplicatedLines
+        | Metric::NewFuzzyDuplicatedLinesDensity => Some(
+            "fuzzy duplication detection is disabled (`[duplication.fuzzy].enabled = true` to enable)",
+        ),
         _ => None,
     }
 }
@@ -219,6 +229,63 @@ mod tests {
         assert_eq!(
             at(20.0),
             (false, vec![Status::Ok, Status::Error, Status::NoData])
+        );
+    }
+
+    #[test]
+    fn fuzzy_metrics_are_no_data_when_disabled_and_ignore_small_changes() {
+        let cond = |metric, op, threshold| Condition {
+            metric,
+            op,
+            threshold,
+        };
+        let disabled = cond(Metric::NewFuzzyDuplicatedLinesDensity, Op::Gt, 0.0);
+        let measures = Measures::from([(Metric::NewLines, Some(40.0))]);
+        let r = evaluate(std::slice::from_ref(&disabled), &measures);
+        assert!(r.passed);
+        assert_eq!(r.conditions[0].status, Status::NoData);
+        assert!(
+            r.conditions[0]
+                .reason
+                .is_some_and(|reason| reason.contains("fuzzy") && reason.contains("disabled")),
+            "{:?}",
+            r.conditions[0].reason
+        );
+        assert_eq!(
+            missing_because(Metric::FuzzyDuplicatedLinesDensity, None),
+            missing_because(Metric::NewFuzzyDuplicatedLines, None)
+        );
+
+        let fuzzy = [
+            cond(Metric::NewFuzzyDuplicatedLines, Op::Gt, 0.0),
+            cond(Metric::NewFuzzyDuplicatedLinesDensity, Op::Gt, 0.0),
+        ];
+        let at = |lines: f64| {
+            let measures = Measures::from([
+                (Metric::NewLines, Some(lines)),
+                (Metric::NewFuzzyDuplicatedLines, Some(4.0)),
+                (Metric::NewFuzzyDuplicatedLinesDensity, Some(20.0)),
+            ]);
+            let r = evaluate(&fuzzy, &measures);
+            (
+                r.passed,
+                r.conditions
+                    .iter()
+                    .map(|c| (c.status, c.reason))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let ignored = Some("fewer than 20 new lines");
+        assert_eq!(
+            at(19.0),
+            (
+                true,
+                vec![(Status::Ignored, ignored), (Status::Ignored, ignored)]
+            )
+        );
+        assert_eq!(
+            at(20.0),
+            (false, vec![(Status::Error, None), (Status::Error, None)])
         );
     }
 

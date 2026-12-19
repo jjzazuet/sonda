@@ -2,7 +2,7 @@ use crate::advisories::Vulnerability;
 use crate::analysis::FileAnalysis;
 use crate::coverage::Coverage;
 use crate::deps::Dependency;
-use crate::duplication::Duplication;
+use crate::duplication::{Duplication, FuzzyDuplication};
 use crate::newcode::{Basis, NewCode};
 
 /// Everything known about a project after analysis: the input to measures,
@@ -12,6 +12,8 @@ pub struct ProjectAnalysis {
     pub(crate) files: Vec<FileAnalysis>,
     /// `duplication.lines` is indexed like `files`.
     pub(crate) duplication: Duplication,
+    /// Optional fuzzy near-duplicate results (ADR-0042); `None` when disabled.
+    pub(crate) fuzzy: Option<FuzzyDuplication>,
     pub(crate) coverage: Coverage,
     pub(crate) new_code: NewCode,
     /// How new code's reference was chosen (ADR-0010).

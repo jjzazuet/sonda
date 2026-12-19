@@ -250,6 +250,7 @@ fn encode_response(result: &Result<FileAnalysis, FileError>) -> Vec<u8> {
     e.usize(a.tokens.len());
     for t in &a.tokens {
         e.u64(t.hash);
+        e.u64(t.normalized_hash);
         e.usize(t.line);
     }
     e.usize(a.facts.len());
@@ -344,10 +345,11 @@ fn decode_response(
     for _ in 0..code_lines.capacity() {
         code_lines.push(d.usize()?);
     }
-    let mut tokens = Vec::with_capacity(d.count(16)?);
+    let mut tokens = Vec::with_capacity(d.count(24)?);
     for _ in 0..tokens.capacity() {
         tokens.push(Token {
             hash: d.u64()?,
+            normalized_hash: d.u64()?,
             line: d.usize()?,
         });
     }
@@ -427,7 +429,7 @@ fn max_request_bytes(config: &Config) -> u64 {
 }
 
 fn max_response_bytes(config: &Config) -> u64 {
-    // Tokens are at most one per source byte (16 bytes each encoded), code
+    // Tokens are at most one per source byte (24 bytes each encoded), code
     // lines one per line (8 bytes); the rest is generous room for issues.
     config
         .scan
@@ -918,6 +920,31 @@ mod tests {
             let decoded = decode_response(&frame, "p/f", lang).unwrap().unwrap();
             assert_eq!(decoded, original, "{lang:?}");
         }
+    }
+
+    #[test]
+    fn normalized_token_hashes_survive_the_worker_protocol() {
+        let mut cfg = Config::default();
+        cfg.duplication.fuzzy.enabled = true;
+        let rules = RuleSet::new(&cfg.rules).unwrap();
+        let src = "function f(a) { return a + 1; }\n";
+        let original = analysis::analyze(
+            "p/f.js",
+            Lang::JavaScript,
+            src,
+            None,
+            &rules,
+            &cfg,
+            far_deadline(),
+        )
+        .unwrap();
+        assert!(original.tokens.iter().any(|t| t.hash != t.normalized_hash));
+        let tokens = original.tokens.clone();
+        let frame = encode_response(&Ok(original));
+        let decoded = decode_response(&frame, "p/f.js", Lang::JavaScript)
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoded.tokens, tokens);
     }
 
     #[test]

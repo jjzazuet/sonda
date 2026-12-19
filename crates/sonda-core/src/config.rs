@@ -76,6 +76,13 @@ function_lines = 80
 min_tokens = 100
 min_lines = 10
 
+# Opt-in near-duplicate detection (ADR-0042). Off by default: exact
+# duplication and the report stay unchanged.
+# [duplication.fuzzy]
+# enabled = false
+# min_similarity_bps = 8000
+# normalization = "identifiers_and_literals"
+
 # The quality gate fails when any condition holds. Metrics prefixed with
 # "new_" only look at new code (see `--new-code`).
 [[gate.conditions]]
@@ -226,6 +233,7 @@ impl Default for Thresholds {
 pub struct DuplicationConfig {
     pub min_tokens: usize,
     pub min_lines: usize,
+    pub fuzzy: FuzzyConfig,
 }
 
 impl Default for DuplicationConfig {
@@ -233,8 +241,44 @@ impl Default for DuplicationConfig {
         DuplicationConfig {
             min_tokens: 100,
             min_lines: 10,
+            fuzzy: FuzzyConfig::default(),
         }
     }
+}
+
+/// Opt-in near-duplicate detection (ADR-0042).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct FuzzyConfig {
+    pub enabled: bool,
+    /// Minimum verified similarity, in basis points (0..=10000).
+    pub min_similarity_bps: u32,
+    pub normalization: Normalization,
+}
+
+impl Default for FuzzyConfig {
+    fn default() -> Self {
+        FuzzyConfig {
+            enabled: false,
+            min_similarity_bps: 8000,
+            normalization: Normalization::IdentifiersAndLiterals,
+        }
+    }
+}
+
+/// Which token values fuzzy matching normalizes before comparing.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Normalization {
+    /// Identifiers and literal values are replaced by category placeholders.
+    #[default]
+    IdentifiersAndLiterals,
+    /// Identifiers only; literals stay as written.
+    Identifiers,
+    /// Literals only; identifiers stay as written.
+    Literals,
+    /// Neither: matching tolerates edits only.
+    None,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -297,10 +341,16 @@ impl Config {
             ("scan.git_timeout_secs", self.scan.git_timeout_secs),
             ("duplication.min_tokens", self.duplication.min_tokens as u64),
         ];
-        match positive.iter().find(|(_, v)| *v == 0) {
-            Some((key, _)) => Err(Error::Config(format!("{key} must be greater than zero"))),
-            None => Ok(()),
+        if let Some((key, _)) = positive.iter().find(|(_, v)| *v == 0) {
+            return Err(Error::Config(format!("{key} must be greater than zero")));
         }
+        let bps = self.duplication.fuzzy.min_similarity_bps;
+        if bps > 10_000 {
+            return Err(Error::Config(format!(
+                "duplication.fuzzy.min_similarity_bps must be between 0 and 10000, not {bps}"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -345,5 +395,54 @@ mod tests {
         assert_eq!(cfg.thresholds.parameters, Some(4));
         assert_eq!(cfg.thresholds.function_lines, 80);
         assert_eq!(cfg.gate, GateConfig::default());
+    }
+
+    #[test]
+    fn fuzzy_defaults_off_and_is_configurable() {
+        let default = Config::default();
+        assert!(!default.duplication.fuzzy.enabled);
+        assert_eq!(default.duplication.fuzzy.min_similarity_bps, 8000);
+        assert_eq!(
+            default.duplication.fuzzy.normalization,
+            Normalization::IdentifiersAndLiterals
+        );
+        let cfg = Config::parse(
+            "[duplication.fuzzy]\nenabled = true\nmin_similarity_bps = 9000\nnormalization = \"literals\"\n",
+        )
+        .unwrap();
+        assert!(cfg.duplication.fuzzy.enabled);
+        assert_eq!(cfg.duplication.fuzzy.min_similarity_bps, 9000);
+        assert_eq!(cfg.duplication.fuzzy.normalization, Normalization::Literals);
+        for mode in ["identifiers", "none", "identifiers_and_literals"] {
+            assert!(
+                Config::parse(&format!("[duplication.fuzzy]\nnormalization = {mode:?}\n")).is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn fuzzy_config_rejects_bad_values_and_unknown_keys() {
+        for (toml, expected) in [
+            (
+                "[duplication.fuzzy]\nmin_similarity_bps = 10001\n",
+                "min_similarity_bps",
+            ),
+            (
+                "[duplication.fuzzy]\nmin_similarity_bps = -1\n",
+                "min_similarity_bps",
+            ),
+            (
+                "[duplication.fuzzy]\nmin_similarity_bps = 8000.5\n",
+                "min_similarity_bps",
+            ),
+            (
+                "[duplication.fuzzy]\nnormalization = \"names\"\n",
+                "normalization",
+            ),
+            ("[duplication.fuzzy]\nbreak_gate = true\n", "unknown field"),
+        ] {
+            let err = Config::parse(toml).unwrap_err().to_string();
+            assert!(err.contains(expected), "{toml}: {err}");
+        }
     }
 }

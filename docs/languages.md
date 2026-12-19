@@ -41,10 +41,12 @@ runs the rules' queries and structural checks on it and collects metrics and
 tokens. For JavaScript/TypeScript and C#, a semantic layer adds the scopes
 and symbols the deeper rules need, and for C# each function's control flow
 and the types of its expressions
-([ADR-0008](adr/0008-semantic-layer.md)). Duplication is then detected
-across all files, new code is computed from git, and everything is combined
-into measures and a quality gate. [ARCHITECTURE.md](../ARCHITECTURE.md)
-describes the pipeline and the layers.
+([ADR-0008](adr/0008-semantic-layer.md)). Exact duplication is then detected
+across all files, with optional opt-in fuzzy near-duplicate detection over
+normalized tokens ([ADR-0042](adr/0042-fuzzy-duplication.md)); new code is
+computed from git, and everything is combined into measures and a quality
+gate. [ARCHITECTURE.md](../ARCHITECTURE.md) describes the pipeline and the
+layers.
 
 ## Taint analysis
 

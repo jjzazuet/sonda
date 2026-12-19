@@ -64,6 +64,256 @@ fn json(out: &Output) -> Value {
     serde_json::from_slice(&out.stdout).expect("valid JSON on stdout")
 }
 
+const FUZZY_LEFT: &str = "def compute(items):\n    total = 0\n    count = 0\n    for value in items:\n        total += value * 2\n        count += 1\n        if value > 0:\n            total += value\n        else:\n            count -= 1\n    return total + count\n";
+const FUZZY_RIGHT: &str = "def calculate(values):\n    result = 0\n    seen = 0\n    for item in values:\n        result += item * 3\n        seen += 1\n        if item > 0:\n            result += item\n        else:\n            seen -= 1\n    return result + seen\n";
+const FUZZY_TOML: &str = "[duplication]\nmin_tokens = 10\nmin_lines = 3\n\n[duplication.fuzzy]\nenabled = true\nmin_similarity_bps = 8000\nnormalization = \"identifiers_and_literals\"\n";
+
+#[test]
+fn fuzzy_duplications_are_warnings_with_metrics_and_outputs() {
+    let dir = project(&[
+        ("src/a_original.py", FUZZY_LEFT),
+        ("src/b_copy.py", FUZZY_RIGHT),
+        ("sonda.toml", FUZZY_TOML),
+    ]);
+    let out = run(
+        &["scan", "--no-gate", "--new-code", "none", "-f", "json"],
+        dir.path(),
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let report = json(&out);
+    assert!(report["duplications"].as_array().unwrap().is_empty());
+    let fuzzy = report["fuzzy_duplications"].as_array().unwrap();
+    assert_eq!(fuzzy.len(), 1, "{report}");
+    assert_eq!(fuzzy[0]["level"], "warning");
+    assert_eq!(fuzzy[0]["original"]["path"], "src/a_original.py");
+    assert_eq!(fuzzy[0]["original"]["start_line"], 1);
+    assert_eq!(fuzzy[0]["original"]["end_line"], 11);
+    assert_eq!(fuzzy[0]["copy"]["path"], "src/b_copy.py");
+    assert_eq!(fuzzy[0]["similarity_bps"], 10_000);
+    assert_eq!(fuzzy[0]["similarity_percent"], 100.0);
+    let bps = fuzzy[0]["similarity_bps"].as_u64().unwrap() as f64;
+    let pct = fuzzy[0]["similarity_percent"].as_f64().unwrap();
+    assert_eq!((pct * 100.0).round() as u64, bps as u64);
+    assert_eq!(report["measures"]["fuzzy_duplicated_lines"], 22.0);
+    assert_eq!(report["measures"]["fuzzy_duplicated_lines_density"], 100.0);
+    assert_eq!(report["measures"]["new_fuzzy_duplicated_lines"], 22.0);
+    assert_eq!(
+        report["measures"]["new_fuzzy_duplicated_lines_density"],
+        100.0
+    );
+
+    let text = run(&["scan", "--no-gate", "--new-code", "none"], dir.path());
+    assert_eq!(code(&text), 0, "{}", stderr(&text));
+    let text = stdout(&text);
+    assert!(
+        text.contains("Fuzzy duplicated blocks (warnings)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("warning src/b_copy.py:1-11  similar to  src/a_original.py:1-11"),
+        "{text}"
+    );
+    assert!(text.contains("Fuzzy duplication 100.0%"), "{text}");
+
+    let sarif = run(
+        &["scan", "--no-gate", "--new-code", "none", "-f", "sarif"],
+        dir.path(),
+    );
+    assert_eq!(code(&sarif), 0, "{}", stderr(&sarif));
+    let sarif: Value = serde_json::from_str(&stdout(&sarif)).unwrap();
+    let results = sarif["runs"][0]["results"].as_array().unwrap();
+    let fuzzy_result = results
+        .iter()
+        .find(|r| r["ruleId"] == "duplication/fuzzy")
+        .unwrap();
+    assert_eq!(fuzzy_result["level"], "warning");
+    assert_eq!(
+        fuzzy_result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+        "src/b_copy.py"
+    );
+    assert_eq!(
+        fuzzy_result["relatedLocations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+        "src/a_original.py"
+    );
+    assert_eq!(fuzzy_result["properties"]["similarity_bps"], 10_000);
+}
+
+#[test]
+fn fuzzy_gate_condition_is_optional_and_can_fail_ci() {
+    let base = [
+        ("src/a_original.py", FUZZY_LEFT),
+        ("src/b_copy.py", FUZZY_RIGHT),
+        ("sonda.toml", FUZZY_TOML),
+    ];
+    let warning_only = project(&base);
+    let out = run(
+        &["scan", "--new-code", "none", "-f", "json"],
+        warning_only.path(),
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let report = json(&out);
+    assert_eq!(report["gate"]["passed"], true);
+    assert!(!report["fuzzy_duplications"].as_array().unwrap().is_empty());
+
+    let gated_toml = format!(
+        "{FUZZY_TOML}\n[[gate.conditions]]\nmetric = \"new_fuzzy_duplicated_lines_density\"\nop = \"gt\"\nthreshold = 3\n"
+    );
+    let gated = project(&[
+        ("src/a_original.py", FUZZY_LEFT),
+        ("src/b_copy.py", FUZZY_RIGHT),
+        ("sonda.toml", gated_toml.as_str()),
+    ]);
+    let out = run(&["scan", "--new-code", "none", "-f", "json"], gated.path());
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    let report = json(&out);
+    assert_eq!(report["gate"]["passed"], false);
+    let condition = &report["gate"]["conditions"][0];
+    assert_eq!(condition["status"], "error");
+    assert_eq!(condition["actual"], 100.0);
+    assert_eq!(
+        code(&run(
+            &["scan", "--no-gate", "--new-code", "none"],
+            gated.path()
+        )),
+        0
+    );
+}
+
+#[test]
+fn disabled_fuzzy_metrics_explain_no_data() {
+    let toml = "[[gate.conditions]]\nmetric = \"new_fuzzy_duplicated_lines_density\"\nop = \"gt\"\nthreshold = 3\n";
+    let src: String = (0..25).map(|i| format!("x{i} = {i}\n")).collect();
+    let dir = project(&[("app.py", src.as_str()), ("sonda.toml", toml)]);
+    let out = run(&["scan", "--new-code", "none", "-f", "json"], dir.path());
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let report = json(&out);
+    assert!(report.get("fuzzy_duplications").is_none());
+    assert!(report["measures"].get("fuzzy_duplicated_lines").is_none());
+    let condition = &report["gate"]["conditions"][0];
+    assert_eq!(condition["status"], "no_data");
+    assert_eq!(condition["actual"], Value::Null);
+    let reason = condition["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("fuzzy") && reason.contains("disabled"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn disabled_fuzzy_reports_are_byte_identical_and_exact_results_stay_unchanged() {
+    let default_toml = "[duplication]\nmin_tokens = 10\nmin_lines = 3\n";
+    let explicit_toml = format!(
+        "{default_toml}\n[duplication.fuzzy]\nenabled = false\nmin_similarity_bps = 8000\nnormalization = \"identifiers_and_literals\"\n"
+    );
+    let default = project(&[
+        ("src/a_original.py", FUZZY_LEFT),
+        ("src/b_copy.py", FUZZY_RIGHT),
+        ("sonda.toml", default_toml),
+    ]);
+    let explicit = project(&[
+        ("src/a_original.py", FUZZY_LEFT),
+        ("src/b_copy.py", FUZZY_RIGHT),
+        ("sonda.toml", explicit_toml.as_str()),
+    ]);
+    for format in ["json", "text", "sarif"] {
+        let args = ["scan", "--no-gate", "--new-code", "none", "-f", format];
+        let a = run(&args, default.path());
+        let b = run(&args, explicit.path());
+        assert_eq!(a.stdout, b.stdout, "{format}");
+        assert_eq!(stdout(&a), stdout(&b), "{format}");
+    }
+    let report = json(&run(
+        &["scan", "--no-gate", "--new-code", "none", "-f", "json"],
+        default.path(),
+    ));
+    assert!(report.get("fuzzy_duplications").is_none());
+    assert!(
+        !stdout(&run(
+            &["scan", "--no-gate", "--new-code", "none"],
+            default.path()
+        ))
+        .contains("Fuzzy")
+    );
+    let enabled = project(&[
+        ("src/a_original.py", FUZZY_LEFT),
+        ("src/b_copy.py", FUZZY_RIGHT),
+        ("sonda.toml", FUZZY_TOML),
+    ]);
+    let enabled_report = json(&run(
+        &["scan", "--no-gate", "--new-code", "none", "-f", "json"],
+        enabled.path(),
+    ));
+    assert_eq!(report["duplications"], enabled_report["duplications"]);
+    for metric in [
+        "duplicated_lines",
+        "duplicated_lines_density",
+        "new_duplicated_lines",
+        "new_duplicated_lines_density",
+    ] {
+        assert_eq!(
+            report["measures"][metric],
+            enabled_report["measures"][metric]
+        );
+    }
+}
+
+#[test]
+fn fuzzy_exact_overlap_masks_copies_and_subtracts_exact_lines() {
+    let dir = project(&[
+        ("a.py", FUZZY_LEFT),
+        ("b.py", FUZZY_LEFT),
+        ("c.py", FUZZY_RIGHT),
+        ("sonda.toml", FUZZY_TOML),
+    ]);
+    let report = json(&run(
+        &["scan", "--no-gate", "--new-code", "none", "-f", "json"],
+        dir.path(),
+    ));
+    let exact = report["duplications"].as_array().unwrap();
+    assert_eq!(exact.len(), 1, "{report}");
+    assert_eq!(exact[0]["original"]["path"], "a.py");
+    assert_eq!(exact[0]["copy"]["path"], "b.py");
+    let fuzzy = report["fuzzy_duplications"].as_array().unwrap();
+    assert_eq!(fuzzy.len(), 1, "{report}");
+    assert_eq!(fuzzy[0]["original"]["path"], "a.py");
+    assert_eq!(fuzzy[0]["copy"]["path"], "c.py");
+    assert_eq!(fuzzy[0]["similarity_bps"], 10_000);
+    // Exact-covered lines on a.py and b.py are subtracted: only c.py's 11
+    // fuzzy-copy lines are counted.
+    assert_eq!(report["measures"]["duplicated_lines"], 22.0);
+    assert_eq!(report["measures"]["fuzzy_duplicated_lines"], 11.0);
+    assert_eq!(report["measures"]["fuzzy_duplicated_lines_density"], 33.3);
+}
+
+#[test]
+fn worker_isolation_does_not_change_the_fuzzy_report() {
+    let dir = project(&[
+        ("src/a_original.py", FUZZY_LEFT),
+        ("src/b_copy.py", FUZZY_RIGHT),
+        ("sonda.toml", FUZZY_TOML),
+    ]);
+    let isolated = run(
+        &["scan", "--no-gate", "--new-code", "none", "-f", "json"],
+        dir.path(),
+    );
+    let in_process = run(
+        &[
+            "scan",
+            "--no-gate",
+            "--new-code",
+            "none",
+            "-f",
+            "json",
+            "--no-isolation",
+        ],
+        dir.path(),
+    );
+    assert_eq!(code(&isolated), 0, "{}", stderr(&isolated));
+    let report = json(&isolated);
+    assert!(!report["fuzzy_duplications"].as_array().unwrap().is_empty());
+    assert_eq!(stdout(&isolated), stdout(&in_process));
+}
+
 #[test]
 fn exit_code_reflects_the_quality_gate() {
     let clean = project(&[("app.py", "x = 1\n")]);
@@ -145,6 +395,15 @@ fn bad_repository_config_is_an_error_not_ignored() {
             "unknown field `rule`",
         ),
         ("[scan]\nfile_timeout_secs = 0\n", "scan.file_timeout_secs"),
+        (
+            "[duplication.fuzzy]\nmin_similarity_bps = 10001\n",
+            "min_similarity_bps",
+        ),
+        (
+            "[duplication.fuzzy]\nnormalization = \"bogus\"\n",
+            "unknown variant",
+        ),
+        ("[duplication.fuzzy]\nbreak_gate = true\n", "unknown field"),
     ] {
         let dir = project(&[("app.py", "x = 1\n"), ("sonda.toml", toml)]);
         let out = run(&["scan"], dir.path());

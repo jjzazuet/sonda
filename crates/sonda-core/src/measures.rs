@@ -70,16 +70,22 @@ pub(crate) fn compute(project: &ProjectAnalysis) -> Measures {
     let mut covered = 0usize;
     let mut new_coverable = 0usize;
     let mut new_covered = 0usize;
+    let mut fuzzy_dup = 0usize;
+    let mut new_fuzzy_dup = 0usize;
     for (idx, f) in project.files.iter().enumerate() {
         let dup_lines = &project.duplication.lines[idx];
+        let fuzzy_lines = project.fuzzy.as_ref().map(|fuzzy| &fuzzy.lines[idx]);
         let hits = project.coverage.files.get(&f.path);
         for &line in &f.code_lines {
             let is_new = project.new_code.is_new(&f.path, line);
             let is_dup = dup_lines.contains(&line);
+            let is_fuzzy = fuzzy_lines.is_some_and(|lines| lines.contains(&line));
             code += 1;
             dup += is_dup as usize;
             new_code += is_new as usize;
             new_dup += (is_new && is_dup) as usize;
+            fuzzy_dup += is_fuzzy as usize;
+            new_fuzzy_dup += (is_new && is_fuzzy) as usize;
         }
         // Coverage counts the lines the coverage tool considered executable.
         for (&line, &h) in hits.into_iter().flatten() {
@@ -99,7 +105,24 @@ pub(crate) fn compute(project: &ProjectAnalysis) -> Measures {
     m.insert(Metric::NewDuplicatedLines, Some(new_dup as f64));
     m.insert(Metric::NewDuplicatedLinesDensity, pct(new_dup, new_code));
     m.insert(Metric::NewCoverage, pct(new_covered, new_coverable));
-    debug_assert_eq!(m.len(), Metric::ALL.len(), "every metric is computed");
+    if project.fuzzy.is_some() {
+        m.insert(Metric::FuzzyDuplicatedLines, Some(fuzzy_dup as f64));
+        m.insert(
+            Metric::FuzzyDuplicatedLinesDensity,
+            pct(fuzzy_dup, code).or(Some(0.0)),
+        );
+        m.insert(Metric::NewFuzzyDuplicatedLines, Some(new_fuzzy_dup as f64));
+        m.insert(
+            Metric::NewFuzzyDuplicatedLinesDensity,
+            pct(new_fuzzy_dup, new_code),
+        );
+    }
+    let fuzzy_metrics = usize::from(project.fuzzy.is_none()) * 4;
+    debug_assert_eq!(
+        m.len(),
+        Metric::ALL.len() - fuzzy_metrics,
+        "every metric is computed"
+    );
     m
 }
 

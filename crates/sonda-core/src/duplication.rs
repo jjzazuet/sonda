@@ -18,11 +18,19 @@ use rayon::slice::ParallelSliceMut;
 use serde::Serialize;
 use std::collections::BTreeSet;
 
+mod fuzzy;
+pub use fuzzy::{FuzzyDuplication, detect_fuzzy, similarity_percent};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Span {
     pub file: usize,
     pub start_line: usize,
     pub end_line: usize,
+    /// Token range in `file`; not part of the report.
+    #[serde(skip)]
+    pub(crate) start_token: usize,
+    #[serde(skip)]
+    pub(crate) end_token: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -105,6 +113,8 @@ impl Windows<'_> {
             file,
             start_line: tokens[start].line,
             end_line: tokens[start + len - 1].line,
+            start_token: start,
+            end_token: start + len,
         };
         let block = Block {
             original: span(fa, ta, pa),
@@ -243,6 +253,7 @@ mod tests {
             } else {
                 out.push(Token {
                     hash: c as u64,
+                    normalized_hash: c as u64,
                     line,
                 });
             }
@@ -260,6 +271,7 @@ mod tests {
         let same: Vec<Token> = (0..n)
             .map(|i| Token {
                 hash: 7,
+                normalized_hash: 7,
                 line: i + 1,
             })
             .collect();
@@ -315,7 +327,11 @@ mod tests {
             raw.into_iter()
                 .map(|(hash, newlines)| {
                     line += newlines / 2;
-                    Token { hash, line }
+                    Token {
+                        hash,
+                        normalized_hash: hash,
+                        line,
+                    }
                 })
                 .collect::<Vec<_>>()
         });
@@ -331,7 +347,14 @@ mod tests {
             hashes in prop::collection::vec(any::<u64>(), 1..200),
             w in 1usize..20,
         ) {
-            let tokens: Vec<Token> = hashes.iter().map(|&hash| Token { hash, line: 1 }).collect();
+            let tokens: Vec<Token> = hashes
+                .iter()
+                .map(|&hash| Token {
+                    hash,
+                    normalized_hash: hash,
+                    line: 1,
+                })
+                .collect();
             let rolled = window_hashes(&tokens, w);
             for (i, h) in rolled.iter().enumerate() {
                 prop_assert_eq!(*h, window_hashes(&tokens[i..i + w], w)[0]);

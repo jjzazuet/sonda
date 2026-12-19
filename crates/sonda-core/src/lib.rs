@@ -326,6 +326,7 @@ mod architecture {
         ("rules/catalog/c.rs", include_str!("rules/catalog/c.rs")),
         ("analysis.rs", include_str!("analysis.rs")),
         ("duplication.rs", include_str!("duplication.rs")),
+        ("duplication/fuzzy.rs", include_str!("duplication/fuzzy.rs")),
         ("newcode.rs", include_str!("newcode.rs")),
         ("baseline.rs", include_str!("baseline.rs")),
         ("coverage/mod.rs", include_str!("coverage/mod.rs")),

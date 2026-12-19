@@ -148,7 +148,13 @@ finding (ADR-0027) has a `flow`: the path its value took, each step a
 `message`, a span (`line`, `column`, `end_line`, `end_column`) and, when the
 step is in another file than the issue, that file's `path`, from the source
 to the sink; other issues have none. SARIF has the same path as the result's
-`codeFlows`.
+`codeFlows`. With `[duplication.fuzzy].enabled = true`, JSON also has an
+additive `fuzzy_duplications` array (omitted when disabled or empty) of
+warning entries with `level`, `original`, `copy`, canonical
+`similarity_bps` and derived `similarity_percent`; text prints them in a
+separate fuzzy warnings section and SARIF emits warning-level
+`duplication/fuzzy` results with the original in `relatedLocations`
+([ADR-0042](adr/0042-fuzzy-duplication.md)).
 
 ## Dependencies and SBOMs
 
