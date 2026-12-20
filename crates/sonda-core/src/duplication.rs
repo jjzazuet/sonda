@@ -19,7 +19,7 @@ use serde::Serialize;
 use std::collections::BTreeSet;
 
 mod fuzzy;
-pub use fuzzy::{FuzzyDuplication, detect_fuzzy, similarity_percent};
+pub use fuzzy::{FuzzyDuplication, FuzzyOptions, detect_fuzzy, similarity_percent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Span {

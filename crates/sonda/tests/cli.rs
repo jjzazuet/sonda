@@ -139,6 +139,32 @@ fn fuzzy_duplications_are_warnings_with_metrics_and_outputs() {
 }
 
 #[test]
+fn fuzzy_same_file_requires_opt_in() {
+    let src = format!("{FUZZY_LEFT}\n{FUZZY_RIGHT}");
+    let off = project(&[("app.py", src.as_str()), ("sonda.toml", FUZZY_TOML)]);
+    let report = json(&run(
+        &["scan", "--no-gate", "--new-code", "none", "-f", "json"],
+        off.path(),
+    ));
+    assert!(report.get("fuzzy_duplications").is_none(), "{report}");
+
+    let same_file_toml = format!("{FUZZY_TOML}same_file = true\n");
+    let on = project(&[
+        ("app.py", src.as_str()),
+        ("sonda.toml", same_file_toml.as_str()),
+    ]);
+    let report = json(&run(
+        &["scan", "--no-gate", "--new-code", "none", "-f", "json"],
+        on.path(),
+    ));
+    let fuzzy = report["fuzzy_duplications"].as_array().unwrap();
+    assert_eq!(fuzzy.len(), 1, "{report}");
+    assert_eq!(fuzzy[0]["original"]["path"], "app.py");
+    assert_eq!(fuzzy[0]["copy"]["path"], "app.py");
+    assert_eq!(fuzzy[0]["similarity_bps"], 10_000);
+}
+
+#[test]
 fn fuzzy_gate_condition_is_optional_and_can_fail_ci() {
     let base = [
         ("src/a_original.py", FUZZY_LEFT),
@@ -399,6 +425,11 @@ fn bad_repository_config_is_an_error_not_ignored() {
             "[duplication.fuzzy]\nmin_similarity_bps = 10001\n",
             "min_similarity_bps",
         ),
+        (
+            "[duplication.fuzzy]\nmin_unique_gram_bps = 10001\n",
+            "min_unique_gram_bps",
+        ),
+        ("[scan]\ngenerated_markers = [\"\"]\n", "generated_markers"),
         (
             "[duplication.fuzzy]\nnormalization = \"bogus\"\n",
             "unknown variant",

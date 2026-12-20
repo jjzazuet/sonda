@@ -10,7 +10,7 @@ use super::{Duplication, Span};
 use crate::analysis::Token;
 use std::collections::{BTreeSet, VecDeque};
 
-const MAX_ANCHOR_OCCURRENCES: usize = 64;
+const MAX_ANCHOR_SAMPLE: usize = 64;
 const MAX_CANDIDATE_PAIRS: usize = 10_000;
 const MAX_BLOCK_TOKENS: usize = 2_000;
 const MAX_CHAIN_GAP: usize = 256;
@@ -18,6 +18,11 @@ const MAX_VERIFICATION_CELLS: u64 = 10_000_000;
 const WINNOW_K: usize = 5;
 const WINNOW_W: usize = 20;
 const BASE: u64 = 0x0000_0100_0000_01b3;
+/// Groups up to this size generate every pair; larger groups pair members
+/// with their leader, so one common anchor cannot consume the pair budget.
+const MAX_ALL_PAIRS_GROUP: usize = 8;
+/// Length of the normalized n-grams compared by the uniqueness filter.
+const UNIQUE_GRAM_LEN: usize = 5;
 
 /// One verified fuzzy block. `similarity_bps` is the canonical integer score
 /// in `0..=10000`.
@@ -43,28 +48,30 @@ pub fn similarity_percent(similarity_bps: u32) -> f64 {
     f64::from(similarity_bps) / 100.0
 }
 
+/// Thresholds and policies for a fuzzy pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FuzzyOptions {
+    pub min_tokens: usize,
+    pub min_lines: usize,
+    pub min_similarity_bps: u32,
+    pub same_file: bool,
+    pub min_distinct_tokens: usize,
+    pub min_unique_gram_bps: u32,
+}
+
 pub fn detect_fuzzy(
     files: &[&[Token]],
     exact: &Duplication,
-    min_tokens: usize,
-    min_lines: usize,
-    min_similarity_bps: u32,
+    opts: FuzzyOptions,
 ) -> FuzzyDuplication {
     let mask = Mask::new(files, exact);
-    let (k, w) = winnowing_params(min_tokens);
+    let (k, w) = winnowing_params(opts.min_tokens);
     let anchors = collect_anchors(files, &mask, k, w);
     let mut caps = Caps::default();
-    let pairs = candidate_pairs(&anchors, k, &mut caps);
+    let pairs = candidate_pairs(&anchors, k, &opts, &mut caps);
     let seeds = seeds_from_pairs(files, &mask, k, &pairs, &mut caps);
     let chains = chain_seeds(&mask, &seeds);
-    let blocks = verify_chains(
-        files,
-        &chains,
-        min_tokens,
-        min_lines,
-        min_similarity_bps,
-        &mut caps,
-    );
+    let blocks = verify_chains(files, &chains, &seeds, &opts, &mut caps);
     let blocks = disjoint_blocks(files.len(), blocks);
     let lines = fuzzy_lines(files.len(), &blocks, exact);
     FuzzyDuplication {
@@ -137,7 +144,6 @@ fn prefix_counts(flags: &[bool]) -> Vec<usize> {
 
 #[derive(Default)]
 struct Caps {
-    frequent_skipped: usize,
     candidate_cap: bool,
     block_cap: bool,
     verification_cap: bool,
@@ -146,12 +152,6 @@ struct Caps {
 impl Caps {
     fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
-        if self.frequent_skipped > 0 {
-            out.push(format!(
-                "fuzzy duplication: skipped {} frequent anchor hash(es) (more than {} occurrences)",
-                self.frequent_skipped, MAX_ANCHOR_OCCURRENCES
-            ));
-        }
         if self.candidate_cap {
             out.push(format!(
                 "fuzzy duplication: stopped after {MAX_CANDIDATE_PAIRS} candidate pairs"
@@ -292,44 +292,160 @@ struct Candidate {
     pb: usize,
 }
 
-fn candidate_pairs(anchors: &[Anchor], k: usize, caps: &mut Caps) -> Vec<Candidate> {
+fn candidate_pairs(
+    anchors: &[Anchor],
+    k: usize,
+    opts: &FuzzyOptions,
+    caps: &mut Caps,
+) -> Vec<Candidate> {
     let mut pairs = Vec::new();
-    let mut i = 0usize;
-    while i < anchors.len() && !caps.candidate_cap {
-        let mut j = i + 1;
-        while j < anchors.len() && anchors[j].hash == anchors[i].hash {
-            j += 1;
+    for (start, end) in anchor_groups(anchors) {
+        if !add_group_pairs(&anchors[start..end], k, opts, &mut pairs, caps) {
+            break;
         }
-        let group = &anchors[i..j];
-        if group.len() > MAX_ANCHOR_OCCURRENCES {
-            caps.frequent_skipped += 1;
-        } else if group.len() >= 2 {
-            add_group_pairs(group, k, &mut pairs, caps);
-        }
-        i = j;
     }
     pairs
 }
 
-fn add_group_pairs(group: &[Anchor], k: usize, pairs: &mut Vec<Candidate>, caps: &mut Caps) {
-    for (offset, first) in group.iter().enumerate() {
-        for second in &group[offset + 1..] {
-            if pairs.len() >= MAX_CANDIDATE_PAIRS {
-                caps.candidate_cap = true;
-                return;
-            }
-            let overlaps = first.file == second.file && second.pos - first.pos < k;
-            if overlaps {
-                continue;
-            }
-            pairs.push(Candidate {
-                fa: first.file,
-                pa: first.pos,
-                fb: second.file,
-                pb: second.pos,
-            });
+/// Ranges of equal-hash anchors, rare first so a pair budget is spent on
+/// distinctive anchors before common ones, with the hash as a stable tie-break.
+fn anchor_groups(anchors: &[Anchor]) -> Vec<(usize, usize)> {
+    let mut groups = Vec::new();
+    let mut i = 0usize;
+    while i < anchors.len() {
+        let mut j = i + 1;
+        while j < anchors.len() && anchors[j].hash == anchors[i].hash {
+            j += 1;
+        }
+        if j - i >= 2 {
+            groups.push((i, j));
+        }
+        i = j;
+    }
+    groups.sort_unstable_by_key(|&(start, end)| (end - start, anchors[start].hash));
+    groups
+}
+
+/// Pair the members of one anchor group, returning `false` when the global
+/// candidate-pair cap was hit.
+fn add_group_pairs(
+    group: &[Anchor],
+    k: usize,
+    opts: &FuzzyOptions,
+    pairs: &mut Vec<Candidate>,
+    caps: &mut Caps,
+) -> bool {
+    if group.len() > MAX_ANCHOR_SAMPLE {
+        let sampled = sample_group(group);
+        return pair_group(&sampled, k, opts, pairs, caps);
+    }
+    pair_group(group, k, opts, pairs, caps)
+}
+
+fn pair_group(
+    group: &[Anchor],
+    k: usize,
+    opts: &FuzzyOptions,
+    pairs: &mut Vec<Candidate>,
+    caps: &mut Caps,
+) -> bool {
+    if group.len() <= MAX_ALL_PAIRS_GROUP {
+        add_all_pairs(group, k, opts, pairs, caps)
+    } else {
+        add_leader_pairs(group, k, opts, pairs, caps)
+    }
+}
+
+/// Deterministic sample of a frequent anchor group: prefer the first
+/// occurrence in each distinct file, then fill in sorted order up to
+/// `MAX_ANCHOR_SAMPLE`.
+fn sample_group(group: &[Anchor]) -> Vec<Anchor> {
+    let mut chosen = BTreeSet::new();
+    let mut files = BTreeSet::new();
+    for (index, anchor) in group.iter().enumerate() {
+        if chosen.len() == MAX_ANCHOR_SAMPLE {
+            break;
+        }
+        if files.insert(anchor.file) {
+            chosen.insert(index);
         }
     }
+    for (index, _) in group.iter().enumerate() {
+        if chosen.len() == MAX_ANCHOR_SAMPLE {
+            break;
+        }
+        chosen.insert(index);
+    }
+    chosen.into_iter().map(|index| group[index]).collect()
+}
+
+fn add_all_pairs(
+    group: &[Anchor],
+    k: usize,
+    opts: &FuzzyOptions,
+    pairs: &mut Vec<Candidate>,
+    caps: &mut Caps,
+) -> bool {
+    for (offset, first) in group.iter().enumerate() {
+        if !add_pairs_with_leader(first, &group[offset + 1..], k, opts, pairs, caps) {
+            return false;
+        }
+    }
+    true
+}
+
+fn add_leader_pairs(
+    group: &[Anchor],
+    k: usize,
+    opts: &FuzzyOptions,
+    pairs: &mut Vec<Candidate>,
+    caps: &mut Caps,
+) -> bool {
+    let Some((first, rest)) = group.split_first() else {
+        return true;
+    };
+    add_pairs_with_leader(first, rest, k, opts, pairs, caps)
+}
+
+fn add_pairs_with_leader(
+    first: &Anchor,
+    rest: &[Anchor],
+    k: usize,
+    opts: &FuzzyOptions,
+    pairs: &mut Vec<Candidate>,
+    caps: &mut Caps,
+) -> bool {
+    for second in rest {
+        if !add_pair(first, second, k, opts, pairs, caps) {
+            return false;
+        }
+    }
+    true
+}
+
+fn add_pair(
+    first: &Anchor,
+    second: &Anchor,
+    k: usize,
+    opts: &FuzzyOptions,
+    pairs: &mut Vec<Candidate>,
+    caps: &mut Caps,
+) -> bool {
+    let same_file = first.file == second.file;
+    if same_file && (!opts.same_file || second.pos - first.pos < k) {
+        return true;
+    }
+    if pairs.len() >= MAX_CANDIDATE_PAIRS {
+        caps.candidate_cap = true;
+        return false;
+    }
+    pairs.push(Candidate {
+        fa: first.file,
+        pa: first.pos,
+        fb: second.file,
+        pb: second.pos,
+    });
+    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -455,14 +571,34 @@ struct Chain {
     a_end: usize,
     b_start: usize,
     b_end: usize,
+    /// Index range into the sorted seeds that formed this chain, so an
+    /// overlong chain can be split at its widest gap during verification.
+    seed_start: usize,
+    seed_end: usize,
+}
+
+impl Chain {
+    fn from_seed(seed: Seed, index: usize) -> Self {
+        Chain {
+            fa: seed.fa,
+            fb: seed.fb,
+            a_start: seed.a0,
+            a_end: seed.a0 + seed.len,
+            b_start: seed.b0,
+            b_end: seed.b0 + seed.len,
+            seed_start: index,
+            seed_end: index + 1,
+        }
+    }
 }
 
 fn chain_seeds(mask: &Mask, seeds: &[Seed]) -> Vec<Chain> {
     let mut chains = Vec::new();
     let mut current: Option<Chain> = None;
-    for &seed in seeds {
-        let extended = current
-            .and_then(|chain| can_chain(mask, &chain, &seed).then(|| extend_chain(&chain, &seed)));
+    for (index, &seed) in seeds.iter().enumerate() {
+        let extended = current.and_then(|chain| {
+            can_chain(mask, &chain, &seed).then(|| extend_chain(&chain, &seed, index))
+        });
         if let Some(chain) = extended {
             current = Some(chain);
             continue;
@@ -470,14 +606,7 @@ fn chain_seeds(mask: &Mask, seeds: &[Seed]) -> Vec<Chain> {
         if let Some(chain) = current.take() {
             chains.push(chain);
         }
-        current = Some(Chain {
-            fa: seed.fa,
-            fb: seed.fb,
-            a_start: seed.a0,
-            a_end: seed.a0 + seed.len,
-            b_start: seed.b0,
-            b_end: seed.b0 + seed.len,
-        });
+        current = Some(Chain::from_seed(seed, index));
     }
     if let Some(chain) = current {
         chains.push(chain);
@@ -509,7 +638,7 @@ fn can_chain(mask: &Mask, chain: &Chain, seed: &Seed) -> bool {
     chain.fa != chain.fb || new_a_end <= chain.b_start
 }
 
-fn extend_chain(chain: &Chain, seed: &Seed) -> Chain {
+fn extend_chain(chain: &Chain, seed: &Seed, index: usize) -> Chain {
     Chain {
         fa: chain.fa,
         fb: chain.fb,
@@ -517,46 +646,136 @@ fn extend_chain(chain: &Chain, seed: &Seed) -> Chain {
         a_end: chain.a_end.max(seed.a0 + seed.len),
         b_start: chain.b_start,
         b_end: chain.b_end.max(seed.b0 + seed.len),
+        seed_start: chain.seed_start,
+        seed_end: index + 1,
     }
 }
 
 fn verify_chains(
     files: &[&[Token]],
     chains: &[Chain],
-    min_tokens: usize,
-    min_lines: usize,
-    min_similarity_bps: u32,
+    seeds: &[Seed],
+    opts: &FuzzyOptions,
     caps: &mut Caps,
 ) -> Vec<FuzzyBlock> {
     let mut blocks = Vec::new();
     let mut budget = MAX_VERIFICATION_CELLS;
-    for chain in chains {
-        let Some((ta, tb)) = file_pair(files, chain) else {
-            continue;
-        };
-        let (Some(a), Some(b)) = (
-            ta.get(chain.a_start..chain.a_end),
-            tb.get(chain.b_start..chain.b_end),
-        ) else {
-            continue;
-        };
-        let Some(matched) = verified_matches(a, b, &mut budget, caps) else {
+    for &chain in chains {
+        if !verify_chain_with_splits(files, chain, seeds, opts, &mut budget, caps, &mut blocks) {
             break;
-        };
-        let Some(block) = make_block(
-            chain,
-            a,
-            b,
-            matched,
-            min_tokens,
-            min_lines,
-            min_similarity_bps,
-        ) else {
-            continue;
-        };
-        blocks.push(block);
+        }
     }
     blocks
+}
+
+/// Verify a chain; if it is rejected for similarity or quality, split it at
+/// its widest seed gap and retry the pieces. One far-away seed chained across
+/// a large gap must not hide a strong local block.
+fn verify_chain_with_splits(
+    files: &[&[Token]],
+    chain: Chain,
+    seeds: &[Seed],
+    opts: &FuzzyOptions,
+    budget: &mut u64,
+    caps: &mut Caps,
+    blocks: &mut Vec<FuzzyBlock>,
+) -> bool {
+    let mut pending = vec![chain];
+    while let Some(chain) = pending.pop() {
+        match verify_chain(files, &chain, opts, budget, caps) {
+            ChainCheck::Block(block) => blocks.push(block),
+            ChainCheck::Rejected => {}
+            ChainCheck::Split => {
+                if let Some((left, right)) = split_chain(&chain, seeds) {
+                    pending.push(right);
+                    pending.push(left);
+                }
+            }
+            ChainCheck::Budget => return false,
+        }
+    }
+    true
+}
+
+/// Split a chain only at a gap present on both sides: a one-sided gap is
+/// an insertion/deletion the alignment should score as an edit, while a
+/// two-sided divergent gap can be an unrelated seed chained far from a block.
+fn split_chain(chain: &Chain, seeds: &[Seed]) -> Option<(Chain, Chain)> {
+    let count = chain.seed_end.checked_sub(chain.seed_start)?;
+    if count < 2 {
+        return None;
+    }
+    let split = widest_divergent_gap(chain, seeds)?;
+    let left = chain_for_range(seeds, chain.seed_start, split)?;
+    let right = chain_for_range(seeds, split, chain.seed_end)?;
+    Some((left, right))
+}
+
+fn widest_divergent_gap(chain: &Chain, seeds: &[Seed]) -> Option<usize> {
+    let mut split = None;
+    let mut widest = 0usize;
+    for index in chain.seed_start + 1..chain.seed_end {
+        let previous = seeds.get(index - 1)?;
+        let next = seeds.get(index)?;
+        let gap_a = next.a0.saturating_sub(previous.a0 + previous.len);
+        let gap_b = next.b0.saturating_sub(previous.b0 + previous.len);
+        if gap_a == 0 || gap_b == 0 {
+            continue;
+        }
+        let gap = gap_a.max(gap_b);
+        if gap > widest {
+            widest = gap;
+            split = Some(index);
+        }
+    }
+    split
+}
+
+fn chain_for_range(seeds: &[Seed], start: usize, end: usize) -> Option<Chain> {
+    let first = seeds.get(start)?;
+    let last = seeds.get(end.checked_sub(1)?)?;
+    Some(Chain {
+        fa: first.fa,
+        fb: first.fb,
+        a_start: first.a0,
+        a_end: last.a0 + last.len,
+        b_start: first.b0,
+        b_end: last.b0 + last.len,
+        seed_start: start,
+        seed_end: end,
+    })
+}
+
+enum ChainCheck {
+    Block(FuzzyBlock),
+    Rejected,
+    Split,
+    Budget,
+}
+
+fn verify_chain(
+    files: &[&[Token]],
+    chain: &Chain,
+    opts: &FuzzyOptions,
+    budget: &mut u64,
+    caps: &mut Caps,
+) -> ChainCheck {
+    let Some((ta, tb)) = file_pair(files, chain) else {
+        return ChainCheck::Rejected;
+    };
+    let (Some(a), Some(b)) = (
+        ta.get(chain.a_start..chain.a_end),
+        tb.get(chain.b_start..chain.b_end),
+    ) else {
+        return ChainCheck::Rejected;
+    };
+    if a.len().min(b.len()) < opts.min_tokens {
+        return ChainCheck::Rejected;
+    }
+    let Some(matched) = verified_matches(a, b, budget, caps) else {
+        return ChainCheck::Budget;
+    };
+    check_block(chain, a, b, matched, opts)
 }
 
 fn file_pair<'a>(files: &'a [&'a [Token]], chain: &Chain) -> Option<(&'a [Token], &'a [Token])> {
@@ -577,33 +796,66 @@ fn verified_matches(a: &[Token], b: &[Token], budget: &mut u64, caps: &mut Caps)
     Some(lcs_len(a, b))
 }
 
-fn make_block(
+fn check_block(
     chain: &Chain,
     a: &[Token],
     b: &[Token],
     matched: usize,
-    min_tokens: usize,
-    min_lines: usize,
-    min_similarity_bps: u32,
-) -> Option<FuzzyBlock> {
+    opts: &FuzzyOptions,
+) -> ChainCheck {
     let max_len = a.len().max(b.len());
     if max_len == 0 {
-        return None;
-    }
-    let similarity_bps = ((matched as u64 * 10_000) / max_len as u64) as u32;
-    if similarity_bps < min_similarity_bps || matched < min_tokens {
-        return None;
+        return ChainCheck::Rejected;
     }
     let original = span(chain.fa, a, chain.a_start);
     let copy = span(chain.fb, b, chain.b_start);
-    if copy.end_line - copy.start_line + 1 < min_lines {
-        return None;
+    if matched < opts.min_tokens || copy.end_line - copy.start_line + 1 < opts.min_lines {
+        return ChainCheck::Rejected;
     }
-    Some(FuzzyBlock {
+    let similarity_bps = ((matched as u64 * 10_000) / max_len as u64) as u32;
+    if similarity_bps < opts.min_similarity_bps {
+        return ChainCheck::Split;
+    }
+    if !passes_quality(a, b, opts) {
+        return ChainCheck::Split;
+    }
+    ChainCheck::Block(FuzzyBlock {
         original,
         copy,
         similarity_bps,
     })
+}
+
+/// Distinct normalized tokens and unique normalized n-grams reject repetitive
+/// boilerplate (fixtures, declaration runs, accessor templates) while keeping
+/// renamed/literal-changed copies, whose normalized sequences are unchanged.
+fn passes_quality(a: &[Token], b: &[Token], opts: &FuzzyOptions) -> bool {
+    let span_ok = |tokens: &[Token]| {
+        (opts.min_distinct_tokens == 0 || distinct_normalized(tokens) >= opts.min_distinct_tokens)
+            && (opts.min_unique_gram_bps == 0
+                || unique_gram_bps(tokens) >= opts.min_unique_gram_bps)
+    };
+    span_ok(a) && span_ok(b)
+}
+
+fn distinct_normalized(tokens: &[Token]) -> usize {
+    tokens
+        .iter()
+        .map(|token| token.normalized_hash)
+        .collect::<BTreeSet<_>>()
+        .len()
+}
+
+fn unique_gram_bps(tokens: &[Token]) -> u32 {
+    if tokens.is_empty() {
+        return 0;
+    }
+    let k = UNIQUE_GRAM_LEN.min(tokens.len());
+    let mut grams = gram_hashes(tokens, 0, tokens.len(), k);
+    let total = grams.len() as u64;
+    grams.sort_unstable();
+    grams.dedup();
+    ((grams.len() as u64 * 10_000) / total) as u32
 }
 
 fn span(file: usize, tokens: &[Token], start: usize) -> Span {
@@ -710,11 +962,22 @@ mod tests {
         }
     }
 
+    fn opts(min_tokens: usize, min_lines: usize, min_similarity_bps: u32) -> FuzzyOptions {
+        FuzzyOptions {
+            min_tokens,
+            min_lines,
+            min_similarity_bps,
+            same_file: false,
+            min_distinct_tokens: 10,
+            min_unique_gram_bps: 3000,
+        }
+    }
+
     #[test]
     fn detects_normalized_copy_with_different_identifiers_and_literals() {
         let a = stream(100, 1000, 40, 4);
         let b = stream(100, 5000, 40, 4);
-        let out = detect_fuzzy(&[&a, &b], &no_exact(2), 20, 3, 8000);
+        let out = detect_fuzzy(&[&a, &b], &no_exact(2), opts(20, 3, 8000));
         assert_eq!(out.blocks.len(), 1);
         let block = out.blocks[0];
         assert_eq!((block.original.file, block.original.start_line), (0, 1));
@@ -729,19 +992,24 @@ mod tests {
         let a = stream(0, 0, 20, 4);
         let b = stream(0, 100, 20, 4);
         let exact = no_exact(2);
-        assert_eq!(detect_fuzzy(&[&a, &b], &exact, 20, 5, 8000).blocks.len(), 1);
+        assert_eq!(
+            detect_fuzzy(&[&a, &b], &exact, opts(20, 5, 8000))
+                .blocks
+                .len(),
+            1
+        );
         assert!(
-            detect_fuzzy(&[&a, &b], &exact, 21, 5, 8000)
+            detect_fuzzy(&[&a, &b], &exact, opts(21, 5, 8000))
                 .blocks
                 .is_empty()
         );
         assert!(
-            detect_fuzzy(&[&a, &b], &exact, 20, 6, 8000)
+            detect_fuzzy(&[&a, &b], &exact, opts(20, 6, 8000))
                 .blocks
                 .is_empty()
         );
         assert!(
-            detect_fuzzy(&[&a, &b], &exact, 20, 5, 10_001)
+            detect_fuzzy(&[&a, &b], &exact, opts(20, 5, 10_001))
                 .blocks
                 .is_empty()
         );
@@ -759,20 +1027,20 @@ mod tests {
             t.line += 25;
             t
         }));
-        let out = detect_fuzzy(&[&original, &copy], &no_exact(2), 20, 3, 8000);
+        let out = detect_fuzzy(&[&original, &copy], &no_exact(2), opts(20, 3, 8000));
         assert_eq!(out.blocks.len(), 1);
         // 40 matched tokens out of max(40, 45) = 8888 bps.
         assert_eq!(out.blocks[0].similarity_bps, 8_888);
         assert_eq!(out.blocks[0].copy.start_line, 1);
         assert_eq!(out.blocks[0].copy.end_line, 45);
         assert_eq!(
-            detect_fuzzy(&[&original, &copy], &no_exact(2), 20, 3, 8_888)
+            detect_fuzzy(&[&original, &copy], &no_exact(2), opts(20, 3, 8_888))
                 .blocks
                 .len(),
             1
         );
         assert!(
-            detect_fuzzy(&[&original, &copy], &no_exact(2), 20, 3, 8_889)
+            detect_fuzzy(&[&original, &copy], &no_exact(2), opts(20, 3, 8_889))
                 .blocks
                 .is_empty()
         );
@@ -785,7 +1053,7 @@ mod tests {
             .collect();
         let refs: Vec<&[Token]> = files.iter().map(Vec::as_slice).collect();
         let started = std::time::Instant::now();
-        let out = detect_fuzzy(&refs, &no_exact(files.len()), 100, 10, 8000);
+        let out = detect_fuzzy(&refs, &no_exact(files.len()), opts(100, 10, 8000));
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
             "{:?}",
@@ -802,7 +1070,7 @@ mod tests {
         let c = stream(0, 5000, 40, 4);
         let exact = detect_exact(&[&a, &b, &c], 20, 3);
         assert_eq!(exact.blocks.len(), 1);
-        let out = detect_fuzzy(&[&a, &b, &c], &exact, 20, 3, 8000);
+        let out = detect_fuzzy(&[&a, &b, &c], &exact, opts(20, 3, 8000));
         assert_eq!(out.blocks.len(), 1);
         let block = out.blocks[0];
         assert_eq!(block.original.file, 0, "original stays a fuzzy reference");
@@ -827,7 +1095,18 @@ mod tests {
             t.line += 34;
             t
         }));
-        let out = detect_fuzzy(&[&file], &no_exact(1), 20, 3, 8000);
+        let exact = no_exact(1);
+        assert!(
+            detect_fuzzy(&[&file], &exact, opts(20, 3, 8000))
+                .blocks
+                .is_empty(),
+            "same-file matches are off by default"
+        );
+        let same_file = FuzzyOptions {
+            same_file: true,
+            ..opts(20, 3, 8000)
+        };
+        let out = detect_fuzzy(&[&file], &exact, same_file);
         assert_eq!(out.blocks.len(), 1);
         let block = out.blocks[0];
         assert!(block.original.end_token <= block.copy.start_token);
@@ -835,7 +1114,7 @@ mod tests {
     }
 
     #[test]
-    fn repetitive_input_is_bounded_and_reports_frequency_cap() {
+    fn repetitive_input_is_bounded_without_a_sampling_warning() {
         let n = 200_000;
         let same: Vec<Token> = (0..n)
             .map(|i| Token {
@@ -845,25 +1124,21 @@ mod tests {
             })
             .collect();
         let started = std::time::Instant::now();
-        let out = detect_fuzzy(&[&same], &no_exact(1), 100, 10, 8000);
+        let out = detect_fuzzy(&[&same], &no_exact(1), opts(100, 10, 8000));
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
             "{:?}",
             started.elapsed()
         );
         assert!(out.blocks.is_empty());
-        assert!(
-            out.warnings.iter().any(|w| w.contains("frequent anchor")),
-            "{:?}",
-            out.warnings
-        );
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
     }
 
     #[test]
     fn block_size_cap_warns() {
         let a = stream(0, 0, 2_500, 20);
         let b = stream(0, 50_000, 2_500, 20);
-        let out = detect_fuzzy(&[&a, &b], &no_exact(2), 100, 10, 8000);
+        let out = detect_fuzzy(&[&a, &b], &no_exact(2), opts(100, 10, 8000));
         assert!(
             out.warnings.iter().any(|w| w.contains("2000 tokens")),
             "{:?}",
@@ -874,10 +1149,10 @@ mod tests {
     #[test]
     fn candidate_pair_cap_warns() {
         let files: Vec<Vec<Token>> = (0u64..64)
-            .map(|f| stream(0, f * 100_000, 200, 10))
+            .map(|f| stream(0, f * 100_000, 1_000, 10))
             .collect();
         let refs: Vec<&[Token]> = files.iter().map(Vec::as_slice).collect();
-        let out = detect_fuzzy(&refs, &no_exact(files.len()), 100, 5, 8000);
+        let out = detect_fuzzy(&refs, &no_exact(files.len()), opts(100, 5, 8000));
         assert!(
             out.warnings
                 .iter()
@@ -885,6 +1160,181 @@ mod tests {
             "{:?}",
             out.warnings
         );
+    }
+
+    #[test]
+    fn frequent_anchor_groups_are_sampled_deterministically_without_warning() {
+        let files: Vec<Vec<Token>> = (0u64..70)
+            .map(|f| stream(0, f * 100_000, 120, 10))
+            .collect();
+        let refs: Vec<&[Token]> = files.iter().map(Vec::as_slice).collect();
+        let exact = no_exact(files.len());
+        let out = detect_fuzzy(&refs, &exact, opts(60, 4, 8000));
+        let again = detect_fuzzy(&refs, &exact, opts(60, 4, 8000));
+        assert_eq!(out.blocks, again.blocks);
+        assert_eq!(out.warnings, again.warnings);
+        assert!(!out.blocks.is_empty());
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    }
+
+    #[test]
+    fn candidate_groups_are_rare_first_and_bounded_per_group() {
+        let mut anchors = Vec::new();
+        for hash in 0..160u64 {
+            for file in 0..64usize {
+                anchors.push(Anchor {
+                    hash,
+                    file,
+                    pos: 10,
+                });
+            }
+        }
+        anchors.push(Anchor {
+            hash: 1_000,
+            file: 0,
+            pos: 5,
+        });
+        anchors.push(Anchor {
+            hash: 1_000,
+            file: 1,
+            pos: 7,
+        });
+        let mut caps = Caps::default();
+        let pairs = candidate_pairs(&anchors, 5, &opts(100, 10, 8000), &mut caps);
+        assert!(caps.candidate_cap, "the hostile fixture hits the pair cap");
+        assert_eq!(pairs.len(), MAX_CANDIDATE_PAIRS);
+        assert_eq!(
+            pairs[0],
+            Candidate {
+                fa: 0,
+                pa: 5,
+                fb: 1,
+                pb: 7
+            },
+            "the rare high-hash group is paired before common low-hash groups"
+        );
+
+        let mut group = Vec::new();
+        for file in 0..64usize {
+            group.push(Anchor {
+                hash: 3,
+                file,
+                pos: 0,
+            });
+        }
+        let mut caps = Caps::default();
+        let pairs = candidate_pairs(&group, 5, &opts(100, 10, 8000), &mut caps);
+        assert_eq!(pairs.len(), 63, "large groups pair with their leader only");
+        assert!(!caps.candidate_cap);
+
+        let huge: Vec<Anchor> = (0..80usize)
+            .map(|file| Anchor {
+                hash: 7,
+                file,
+                pos: 0,
+            })
+            .collect();
+        let mut caps = Caps::default();
+        let pairs = candidate_pairs(&huge, 5, &opts(100, 10, 8000), &mut caps);
+        assert_eq!(pairs.len(), 63, "a group is sampled to 64 occurrences");
+        assert!(!caps.candidate_cap);
+
+        let same_file = vec![
+            Anchor {
+                hash: 9,
+                file: 0,
+                pos: 0,
+            },
+            Anchor {
+                hash: 9,
+                file: 0,
+                pos: 10,
+            },
+        ];
+        let mut caps = Caps::default();
+        assert!(
+            candidate_pairs(&same_file, 5, &opts(100, 10, 8000), &mut caps).is_empty(),
+            "same-file pairs are skipped by default"
+        );
+        let with_same_file = FuzzyOptions {
+            same_file: true,
+            ..opts(100, 10, 8000)
+        };
+        let mut caps = Caps::default();
+        assert_eq!(
+            candidate_pairs(&same_file, 5, &with_same_file, &mut caps).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn quality_filter_rejects_repetitive_boilerplate() {
+        // Low distinct vocabulary: five hashes repeating.
+        let repeated = |offset: u64| -> Vec<Token> {
+            (0..100usize)
+                .map(|i| Token {
+                    hash: offset + i as u64,
+                    normalized_hash: (i % 5) as u64,
+                    line: 1 + i / 10,
+                })
+                .collect()
+        };
+        let (a, b) = (repeated(0), repeated(1_000));
+        let exact = no_exact(2);
+        let out = detect_fuzzy(&[&a, &b], &exact, opts(50, 5, 8000));
+        assert!(out.blocks.is_empty(), "{:?}", out.blocks);
+
+        // Ten distinct hashes, but only one repeated 5-gram pattern.
+        let cyclic = |offset: u64| -> Vec<Token> {
+            (0..100usize)
+                .map(|i| Token {
+                    hash: offset + i as u64,
+                    normalized_hash: (i % 10) as u64,
+                    line: 1 + i / 10,
+                })
+                .collect()
+        };
+        let (a, b) = (cyclic(0), cyclic(1_000));
+        let distinct_only = FuzzyOptions {
+            min_unique_gram_bps: 0,
+            ..opts(50, 5, 8000)
+        };
+        assert!(
+            !detect_fuzzy(&[&a, &b], &exact, distinct_only)
+                .blocks
+                .is_empty()
+        );
+        assert!(
+            detect_fuzzy(&[&a, &b], &exact, opts(50, 5, 8000))
+                .blocks
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn chain_gap_does_not_hide_a_local_block() {
+        // Mirrors the frag-falcon fg_remove/fg_root pattern: an exact local
+        // block, then a mismatch gap and a distant small shared seed. Merging
+        // the seed into one chain used to lower the chain's similarity below
+        // the threshold and drop the true local block.
+        let make = |gap_base: u64| -> Vec<Token> {
+            let mut tokens: Vec<Token> = (0..45usize)
+                .map(|i| Token {
+                    hash: i as u64 + gap_base * 1_000,
+                    normalized_hash: i as u64,
+                    line: 1 + i,
+                })
+                .collect();
+            for token in &mut tokens[30..40] {
+                token.normalized_hash = gap_base + 1_000 + token.hash % 97;
+            }
+            tokens
+        };
+        let a = make(0);
+        let b = make(1);
+        let out = detect_fuzzy(&[&a, &b], &no_exact(2), opts(20, 10, 8000));
+        assert_eq!(out.blocks.len(), 1, "{:?}", out.blocks);
+        assert_eq!(out.blocks[0].similarity_bps, 10_000);
     }
 
     proptest! {
@@ -918,8 +1368,13 @@ mod tests {
                 .collect();
             let refs: Vec<&[Token]> = streams.iter().map(Vec::as_slice).collect();
             let exact = no_exact(refs.len());
-            let out = detect_fuzzy(&refs, &exact, min_tokens, min_lines, min_bps);
-            let again = detect_fuzzy(&refs, &exact, min_tokens, min_lines, min_bps);
+            let loose = FuzzyOptions {
+                min_distinct_tokens: 1,
+                min_unique_gram_bps: 0,
+                ..opts(min_tokens, min_lines, min_bps)
+            };
+            let out = detect_fuzzy(&refs, &exact, loose);
+            let again = detect_fuzzy(&refs, &exact, loose);
             prop_assert_eq!(&out.blocks, &again.blocks);
             prop_assert_eq!(&out.lines, &again.lines);
             prop_assert_eq!(&out.warnings, &again.warnings);
