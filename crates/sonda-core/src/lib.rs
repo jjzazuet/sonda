@@ -62,6 +62,7 @@ mod semantic;
 mod ts_syntax;
 mod worker;
 
+pub use duplication::similarity_percent;
 pub use error::Error;
 pub use gate::{
     ConditionResult, GateResult, MIN_NEW_LINES, Status, ignored_because, ignored_on_small_changes,

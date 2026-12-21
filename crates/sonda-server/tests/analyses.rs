@@ -109,6 +109,50 @@ async fn analyses_are_listed_and_show_what_changed() {
 }
 
 #[tokio::test]
+async fn fuzzy_duplications_round_trip_without_changing_warnings() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    db::migrate(&db.pool).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let files = [("a.js", "let a = 1;\nlet b = 2;\n")];
+    let mut body = upload_json_for(dir.path(), &files, "shop", "main");
+    body["report"]["fuzzy_duplications"] = serde_json::json!([{
+        "level": "warning",
+        "original": { "path": "a.js", "start_line": 1, "end_line": 1 },
+        "copy": { "path": "a.js", "start_line": 2, "end_line": 2 },
+        "similarity_bps": 8000,
+        "similarity_percent": 80.0
+    }]);
+    let (status, summary) = upload(&db, &body).await;
+    assert_eq!(status, StatusCode::CREATED, "{summary}");
+    let id = summary["analysis_id"].as_i64().unwrap();
+    let (_, detail) = api(&db, &format!("/api/analyses/{id}")).await;
+    assert_eq!(
+        detail["fuzzyDuplications"],
+        serde_json::json!([{
+            "level": "warning",
+            "original": { "path": "a.js", "startLine": 1, "endLine": 1 },
+            "copy": { "path": "a.js", "startLine": 2, "endLine": 2 },
+            "similarityBps": 8000,
+            "similarityPercent": 80.0
+        }])
+    );
+    assert_eq!(detail["warnings"], serde_json::json!([]));
+    let (_, list) = api(&db, "/api/analyses?project=shop").await;
+    assert_eq!(list["items"][0]["warnings"], 0);
+
+    // An analysis stored before the column existed has null and shows [].
+    sqlx::query("UPDATE analyses SET fuzzy_duplications = NULL WHERE id = $1")
+        .bind(id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let (_, old) = api(&db, &format!("/api/analyses/{id}")).await;
+    assert_eq!(old["fuzzyDuplications"], serde_json::json!([]));
+}
+
+#[tokio::test]
 async fn commit_messages_and_durations_are_stored_and_shown() {
     let Some(db) = TestDb::new().await else {
         return;

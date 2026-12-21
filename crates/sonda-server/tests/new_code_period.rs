@@ -329,7 +329,12 @@ async fn coverage_on_new_code_comes_from_per_file_coverage() {
     let p = project(&app, &token, None).await;
     assert_eq!(
         p["newCodePeriod"]["fromScan"],
-        json!(["new_coverage", "new_duplicated_lines_density"])
+        json!([
+            "new_coverage",
+            "new_duplicated_lines_density",
+            "new_fuzzy_duplicated_lines",
+            "new_fuzzy_duplicated_lines_density"
+        ])
     );
 
     // b.js is new and half covered; a.js is covered but old. The scan saw
@@ -345,7 +350,11 @@ async fn coverage_on_new_code_comes_from_per_file_coverage() {
     assert_eq!(p["measures"]["newCode"]["coverage"], 50.0);
     assert_eq!(
         p["newCodePeriod"]["fromScan"],
-        json!(["new_duplicated_lines_density"])
+        json!([
+            "new_duplicated_lines_density",
+            "new_fuzzy_duplicated_lines",
+            "new_fuzzy_duplicated_lines_density"
+        ])
     );
     assert_eq!(condition(&p, "new_coverage")["actual"], 50.0);
     assert_eq!(condition(&p, "new_coverage")["status"], "error");

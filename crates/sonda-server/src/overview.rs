@@ -1126,6 +1126,9 @@ fn drill_for(metric: &str) -> &'static str {
     match metric {
         m if m.contains("vulnerabilit") => "vulns",
         m if m.contains("coverage") => "coverage",
+        // Fuzzy findings are advisory and have no drill of their own; the
+        // exact duplication drill would show misleading data for them.
+        m if m.contains("fuzzy") => "gate",
         m if m.contains("duplicat") => "dup",
         m if m.contains("debt") => "debt",
         m if m.contains("blocker") || m.contains("critical") || m.contains("bug") => "critical",
@@ -1151,6 +1154,16 @@ mod tests {
     fn conditions_point_at_their_drill_down() {
         assert_eq!(drill_for("new_vulnerabilities"), "vulns");
         assert_eq!(drill_for("new_critical_issues"), "critical");
+        assert_eq!(drill_for("new_duplicated_lines_density"), "dup");
+        // Fuzzy metrics are not exact duplication: don't send them to its drill.
+        for metric in [
+            "fuzzy_duplicated_lines",
+            "fuzzy_duplicated_lines_density",
+            "new_fuzzy_duplicated_lines",
+            "new_fuzzy_duplicated_lines_density",
+        ] {
+            assert_eq!(drill_for(metric), "gate", "{metric}");
+        }
     }
 
     use super::*;

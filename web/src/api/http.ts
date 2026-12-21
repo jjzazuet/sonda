@@ -1,6 +1,6 @@
 import { issueSearchParams } from '@/lib/issues'
 import { initials } from '@/lib/identity'
-import { AuthError, type AnalysisDetail, type ApiToken, type CreatedToken, type AnalysisPage, type ComponentDetail, type ComponentList, type CoverageList, type DependencyList, type FileCoverage, type DependencyReview, type NewCodePeriod, type Drill, type IssueDetail, type IssuePage, PROMPT_LIMIT, type Overview, type ProjectDetail, type ProjectList, type ProjectRules, type ProjectSettings, type DeletedProject, type GitHubApp, type GitHubAppManifest, type GitHubInstallation, type RuleProfileDetail, type RuleProfileSummary, type GateList, type SavedGate, type RuleCatalog, type Security, type SecurityReview, type Session, type Shell, type SondaApi, type User, type UserRow } from './types'
+import { AuthError, type AnalysisDetail, type ApiToken, type CreatedToken, type AnalysisPage, type ComponentDetail, type ComponentList, type CoverageList, type DependencyList, type FileCoverage, type DependencyReview, type NewCodePeriod, type Drill, type IssueDetail, type IssuePage, PROMPT_LIMIT, type Overview, type ProjectDetail, type ProjectList, type ProjectRules, type ProjectSettings, type DeletedProject, type GitHubApp, type GitHubAppManifest, type GitHubInstallation, type RuleProfileDetail, type RuleProfileSummary, type GateList, type SavedGate, type RuleCatalog, type Security, type SecurityReview, type Session, type Shell, type SondaApi, type SourceRange, type User, type UserRow } from './types'
 
 /** Fired when a request finds the session missing or expired. */
 export const UNAUTHORIZED_EVENT = 'sonda:unauthorized'
@@ -129,6 +129,11 @@ export function createHttpApi(base = '/api', fetchFn: typeof fetch = (...args) =
       return call<AnalysisPage>('GET', `/analyses?${p}`)
     },
     analysis: (id) => call<AnalysisDetail>('GET', `/analyses/${id}`),
+    analysisSource: (id, range) =>
+      call<SourceRange>(
+        'GET',
+        `/analyses/${id}/source${query({ path: range.path, start: String(range.start), end: String(range.end) })}`,
+      ),
     projects: () => call<ProjectList>('GET', '/projects'),
     createProject: (key, mainBranch) => call<{ key: string }>('POST', '/projects', { key, mainBranch }),
     project: (key, branch) => call<ProjectDetail>('GET', `/projects/${encodeURIComponent(key)}${query({ branch })}`),

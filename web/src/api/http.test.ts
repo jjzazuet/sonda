@@ -57,6 +57,17 @@ describe('the HTTP API client', () => {
     window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized)
   })
 
+  it('asks for one stored source range of an analysis', async () => {
+    const { fn, calls } = fakeFetch(() =>
+      json({ path: 'src/a.ts', language: 'typescript', startLine: 1, endLine: 2, lines: [], truncated: false }),
+    )
+    const range = await createHttpApi('/api', fn).analysisSource(42, { path: 'src/a.ts', start: 1, end: 2 })
+    expect(range.path).toBe('src/a.ts')
+    expect(calls[0].url).toBe('/api/analyses/42/source?path=src%2Fa.ts&start=1&end=2')
+    expect(calls[0].init.method).toBe('GET')
+    expect(calls[0].init.headers).toEqual({})
+  })
+
   it('asks for the review queue with only the filters set', async () => {
     const { fn, calls } = fakeFetch(() => json({}))
     const api = createHttpApi('/api', fn)

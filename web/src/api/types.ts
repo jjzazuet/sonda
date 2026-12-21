@@ -569,6 +569,10 @@ export interface MeasureSet {
   codeSmells: number | null
   coverage: number | null
   duplication: number | null
+  /** Advisory fuzzy near-duplicate lines; null when fuzzy detection was off or absent. */
+  fuzzyDuplicatedLines: number | null
+  /** Fuzzy near-duplicate density on code lines; null when fuzzy detection was off or absent. */
+  fuzzyDuplication: number | null
   debtMinutes: number | null
 }
 
@@ -681,6 +685,17 @@ export interface FileCoverage {
   functions: { name: string; line: number; calls: number }[] | null
   lines: CodeLine[]
   /** The file is longer than what `lines` shows. */
+  truncated: boolean
+}
+
+/** A file range stored with one analysis' source (`GET /api/analyses/{id}/source`). */
+export interface SourceRange {
+  path: string
+  language: string
+  startLine: number
+  endLine: number
+  lines: CodeLine[]
+  /** The requested range was cut at the server's line cap or the file's end. */
   truncated: boolean
 }
 
@@ -1030,6 +1045,21 @@ export interface AnalysisChanges {
   items: IssueRef[]
 }
 
+export interface FuzzyLocation {
+  path: string
+  startLine: number
+  endLine: number
+}
+
+/** An advisory fuzzy near-duplicate warning (ADR-0042, ADR-0043). */
+export interface FuzzyDuplication {
+  level: 'warning'
+  original: FuzzyLocation
+  copy: FuzzyLocation
+  similarityBps: number
+  similarityPercent: number
+}
+
 export interface AnalysisDetail {
   id: number
   project: string
@@ -1062,6 +1092,8 @@ export interface AnalysisDetail {
   fixed: AnalysisChanges
   previous: { id: number; sha: string } | null
   next: { id: number; sha: string } | null
+  /** Advisory fuzzy near-duplicate warnings; absent from older servers. */
+  fuzzyDuplications?: FuzzyDuplication[]
 }
 
 // ------------------------------------------------------------------ tokens
@@ -1179,6 +1211,8 @@ export interface SondaApi {
   reviewDependency(project: string, patch: DependencyReviewPatch): Promise<DependencyReview>
   analyses(query: AnalysisQuery): Promise<AnalysisPage>
   analysis(id: number): Promise<AnalysisDetail>
+  /** A stored file's line range as one analysis saw it, highlighted by the server. */
+  analysisSource(id: number, range: { path: string; start: number; end: number }): Promise<SourceRange>
   issues(query: IssueQuery): Promise<IssuePage>
   issue(id: number): Promise<IssueDetail>
   /**

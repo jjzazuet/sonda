@@ -84,7 +84,11 @@ pub async fn period(
     .bind(project)
     .fetch_one(&mut *conn)
     .await?;
-    let mut from_scan = vec!["new_duplicated_lines_density"];
+    let mut from_scan = vec![
+        "new_duplicated_lines_density",
+        "new_fuzzy_duplicated_lines",
+        "new_fuzzy_duplicated_lines_density",
+    ];
     if !per_file_coverage {
         from_scan.insert(0, "new_coverage");
     }

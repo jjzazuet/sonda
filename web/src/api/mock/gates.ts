@@ -60,11 +60,16 @@ const METRIC_IDS = [
   'new_lines', 'new_issues', 'new_bugs', 'new_vulnerabilities', 'new_code_smells', 'new_blocker_issues', 'new_critical_issues',
   'new_major_issues', 'new_debt_minutes', 'new_duplicated_lines', 'new_duplicated_lines_density', 'new_coverage',
   'vulnerable_dependencies', 'severe_vulnerable_dependencies', 'new_vulnerable_dependencies', 'new_severe_vulnerable_dependencies',
+  'fuzzy_duplicated_lines', 'fuzzy_duplicated_lines_density', 'new_fuzzy_duplicated_lines', 'new_fuzzy_duplicated_lines_density',
 ]
 const NAMED: Record<string, string> = {
   new_coverage: 'Coverage on new code',
   new_duplicated_lines_density: 'Duplication on new code',
   duplicated_lines_density: 'Duplication',
+  fuzzy_duplicated_lines: 'Fuzzy duplicated lines',
+  fuzzy_duplicated_lines_density: 'Fuzzy duplication',
+  new_fuzzy_duplicated_lines: 'Fuzzy duplicated lines on new code',
+  new_fuzzy_duplicated_lines_density: 'Fuzzy duplication on new code',
   ncloc: 'Lines of code',
 }
 export const METRICS: GateMetric[] = METRIC_IDS.map((id) => ({

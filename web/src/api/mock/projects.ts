@@ -136,6 +136,9 @@ export function projectDetail(key: string, branch?: string, settings?: MockProje
   // Only the main branch fails; the release branch passes.
   const failing = p.gate === 'failed' && on === 'main'
   const history = sampleHistory(p)
+  // Only one project's scan enabled fuzzy duplication, so pages without it
+  // exercise the hidden/absent state.
+  const fuzzy = p.key === 'billing-service'
   return {
     key: p.key,
     name: settings?.name ?? p.name,
@@ -157,8 +160,30 @@ export function projectDetail(key: string, branch?: string, settings?: MockProje
       coverage: p.coverage == null ? null : coverageLevel(p.coverage),
     },
     measures: {
-      overall: { lines: p.ncloc, issues: p.issues, bugs: 18, vulnerabilities: failing ? 5 : 0, codeSmells: p.issues - 18, coverage: p.coverage, duplication: p.duplication, debtMinutes: 10_540 },
-      newCode: { lines: 1_240, issues: 6, bugs: 1, vulnerabilities: failing ? 2 : 0, codeSmells: 3, coverage: p.coverage == null ? null : 76.8, duplication: 1.4, debtMinutes: 95 },
+      overall: {
+        lines: p.ncloc,
+        issues: p.issues,
+        bugs: 18,
+        vulnerabilities: failing ? 5 : 0,
+        codeSmells: p.issues - 18,
+        coverage: p.coverage,
+        duplication: p.duplication,
+        fuzzyDuplicatedLines: fuzzy ? 96 : null,
+        fuzzyDuplication: fuzzy ? 2.3 : null,
+        debtMinutes: 10_540,
+      },
+      newCode: {
+        lines: 1_240,
+        issues: 6,
+        bugs: 1,
+        vulnerabilities: failing ? 2 : 0,
+        codeSmells: 3,
+        coverage: p.coverage == null ? null : 76.8,
+        duplication: 1.4,
+        fuzzyDuplicatedLines: fuzzy ? 12 : null,
+        fuzzyDuplication: fuzzy ? 1.4 : null,
+        debtMinutes: 95,
+      },
     },
     history,
     components: sampleComponents(p),
@@ -189,8 +214,17 @@ function newCodePeriod(key: string, history: ProjectHistoryPoint[]): NewCodePeri
     analyzedAt: start.analyzedAt,
     reset: moved !== undefined,
     version: moved ? null : (byVersion?.version ?? null),
-    // Projects without coverage keep the scan's (empty) value.
-    fromScan: key === 'payments-platform' ? ['new_duplicated_lines_density'] : ['new_coverage', 'new_duplicated_lines_density'],
+    // Projects without coverage keep the scan's (empty) value; fuzzy
+    // metrics always come from the scan.
+    fromScan:
+      key === 'payments-platform'
+        ? ['new_duplicated_lines_density', 'new_fuzzy_duplicated_lines', 'new_fuzzy_duplicated_lines_density']
+        : [
+            'new_coverage',
+            'new_duplicated_lines_density',
+            'new_fuzzy_duplicated_lines',
+            'new_fuzzy_duplicated_lines_density',
+          ],
   }
 }
 

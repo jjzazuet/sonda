@@ -7,7 +7,8 @@ use crate::users::{self, User};
 use crate::{
     analyses, api, components, coverage, db, deleted_projects, dependencies, drill, gates,
     github_app, ingest, issues, new_code, observability, overview, profiles, project_settings,
-    projects, quality_gates, review, rule_settings, rules, security, session, throttle, tokens,
+    projects, quality_gates, review, rule_settings, rules, security, session, source, throttle,
+    tokens,
 };
 use axum::extract::DefaultBodyLimit;
 use axum::http::{HeaderMap, StatusCode, header};
@@ -60,6 +61,7 @@ pub fn router(state: State, web_dir: Option<&Path>) -> Router {
         .route("/drill/{metric}", get(drill::get_drill))
         .route("/analyses", get(analyses::list_analyses))
         .route("/analyses/{id}", get(analyses::get_analysis))
+        .route("/analyses/{id}/source", get(source::get_source))
         .route("/projects", get(projects::list_projects))
         .route("/projects/{key}", get(projects::get_project))
         .route(

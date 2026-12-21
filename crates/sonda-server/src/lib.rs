@@ -39,6 +39,7 @@ pub mod rule_settings;
 pub mod rules;
 pub mod security;
 pub mod session;
+pub mod source;
 pub mod store;
 pub mod stored_secrets;
 pub mod throttle;

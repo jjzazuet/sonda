@@ -149,6 +149,10 @@ pub(crate) fn metric_name(metric: &str) -> String {
         "new_coverage" => "Coverage on new code".to_string(),
         "new_duplicated_lines_density" => "Duplication on new code".to_string(),
         "duplicated_lines_density" => "Duplication".to_string(),
+        "fuzzy_duplicated_lines" => "Fuzzy duplicated lines".to_string(),
+        "fuzzy_duplicated_lines_density" => "Fuzzy duplication".to_string(),
+        "new_fuzzy_duplicated_lines" => "Fuzzy duplicated lines on new code".to_string(),
+        "new_fuzzy_duplicated_lines_density" => "Fuzzy duplication on new code".to_string(),
         "ncloc" => "Lines of code".to_string(),
         m => {
             let words = m.replace('_', " ");
@@ -279,6 +283,8 @@ pub struct MeasureSet {
     pub code_smells: Option<f64>,
     pub coverage: Option<f64>,
     pub duplication: Option<f64>,
+    pub fuzzy_duplicated_lines: Option<f64>,
+    pub fuzzy_duplication: Option<f64>,
     pub debt_minutes: Option<f64>,
 }
 
@@ -311,6 +317,8 @@ pub(crate) fn measure_set(m: &Value, prefix: &str) -> MeasureSet {
         code_smells: get("code_smells"),
         coverage: get("coverage"),
         duplication: get("duplicated_lines_density"),
+        fuzzy_duplicated_lines: get("fuzzy_duplicated_lines"),
+        fuzzy_duplication: get("fuzzy_duplicated_lines_density"),
         debt_minutes: get("debt_minutes"),
     }
 }
@@ -391,6 +399,40 @@ mod tests {
             condition_label(&c("new_duplicated_lines_density", "gt", 3.0)),
             "Duplication on new code > 3%"
         );
+        assert_eq!(
+            condition_label(&c("fuzzy_duplicated_lines", "gt", 0.0)),
+            "Fuzzy duplicated lines > 0"
+        );
+        assert_eq!(
+            condition_label(&c("fuzzy_duplicated_lines_density", "gt", 5.0)),
+            "Fuzzy duplication > 5%"
+        );
+        assert_eq!(
+            condition_label(&c("new_fuzzy_duplicated_lines", "gt", 0.0)),
+            "Fuzzy duplicated lines on new code > 0"
+        );
+        assert_eq!(
+            condition_label(&c("new_fuzzy_duplicated_lines_density", "gt", 5.0)),
+            "Fuzzy duplication on new code > 5%"
+        );
+    }
+
+    #[test]
+    fn fuzzy_measures_stay_null_when_absent_and_keep_zero() {
+        let absent = measure_set(&json!({}), "");
+        assert_eq!(absent.fuzzy_duplicated_lines, None);
+        assert_eq!(absent.fuzzy_duplication, None);
+        let zero = measure_set(
+            &json!({
+                "fuzzy_duplicated_lines": 0.0,
+                "fuzzy_duplicated_lines_density": 0.0,
+                "new_fuzzy_duplicated_lines": 0.0,
+                "new_fuzzy_duplicated_lines_density": 0.0
+            }),
+            "new_",
+        );
+        assert_eq!(zero.fuzzy_duplicated_lines, Some(0.0));
+        assert_eq!(zero.fuzzy_duplication, Some(0.0));
     }
 
     #[test]
@@ -433,6 +475,35 @@ mod tests {
         evaluate_gate(&mut gate, &full);
         assert_eq!(gate["conditions"][0]["status"], "ok");
         assert!(gate["conditions"][0].get("reason").is_none());
+    }
+
+    #[test]
+    fn fuzzy_gate_conditions_report_no_data_and_small_change_ignored() {
+        let cond = |metric: &str| json!({ "metric": metric, "op": "gt", "threshold": 1.0 });
+        let mut gate = json!({ "conditions": [cond("new_fuzzy_duplicated_lines_density")] });
+        assert!(evaluate_gate(
+            &mut gate,
+            &json!({ "new_lines": 40.0, "new_fuzzy_duplicated_lines_density": null })
+        ));
+        assert_eq!(gate["conditions"][0]["status"], "no_data");
+        assert!(
+            gate["conditions"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("fuzzy duplication detection is disabled")
+        );
+        assert!(evaluate_gate(
+            &mut gate,
+            &json!({ "new_lines": 10.0, "new_fuzzy_duplicated_lines_density": 20.0 })
+        ));
+        assert_eq!(gate["conditions"][0]["status"], "ignored");
+        assert_eq!(gate["conditions"][0]["reason"], "fewer than 20 new lines");
+        assert!(!evaluate_gate(
+            &mut gate,
+            &json!({ "new_lines": 40.0, "new_fuzzy_duplicated_lines_density": 20.0 })
+        ));
+        assert_eq!(gate["conditions"][0]["status"], "error");
+        assert_eq!(gate["conditions"][0]["actual"], 20.0);
     }
 
     #[test]

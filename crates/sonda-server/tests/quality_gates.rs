@@ -185,3 +185,160 @@ async fn a_server_gate_judges_its_projects_instead_of_sonda_toml() {
     assert_eq!(send(&app, delete()).await.0, StatusCode::NO_CONTENT);
     assert_eq!(send(&app, delete()).await.0, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn fuzzy_metrics_have_labels_and_gate_conditions_rejudge() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    db::migrate(&db.pool).await.unwrap();
+    let app = http::router(state_with(db.pool.clone(), true), None);
+    create_user(&db, "ada", "admin").await;
+    create_user(&db, "max", "member").await;
+    let ada = sign_in(&app, "ada", PASSWORD).await.unwrap();
+    let max = sign_in(&app, "max", PASSWORD).await.unwrap();
+
+    // The gates API lists the four fuzzy metrics with explicit labels.
+    let gates = ok(&app, get_as("/api/gates", &max)).await;
+    let metrics = gates["metrics"].as_array().unwrap();
+    for (id, name, percent) in [
+        ("fuzzy_duplicated_lines", "Fuzzy duplicated lines", false),
+        ("fuzzy_duplicated_lines_density", "Fuzzy duplication", true),
+        (
+            "new_fuzzy_duplicated_lines",
+            "Fuzzy duplicated lines on new code",
+            false,
+        ),
+        (
+            "new_fuzzy_duplicated_lines_density",
+            "Fuzzy duplication on new code",
+            true,
+        ),
+    ] {
+        let m = metrics.iter().find(|m| m["id"] == id).unwrap_or_else(|| {
+            panic!("missing metric {id}");
+        });
+        assert_eq!(
+            (&m["name"], &m["percent"]),
+            (&json!(name), &json!(percent)),
+            "{id}"
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    // Each upload changes at least 20 lines, so the new-code fuzzy condition
+    // isn't ignored as a small change.
+    let source =
+        |tag: char| -> String { (0..24).map(|i| format!("let {tag}{i} = {i};\n")).collect() };
+    let version_a = source('a');
+    let version_b = source('b');
+    let version_c = source('c');
+    let version_d = source('d');
+    // Baseline; then an old/disabled scan with 24 changed lines (enough that
+    // the new-code condition isn't ignored as a small change) and no fuzzy
+    // metrics: the fuzzy condition has no data because detection is disabled.
+    let first = upload_json_for(dir.path(), &[("a.js", &version_a)], "shop", "main");
+    let (status, _) = upload(&db, &first).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let disabled = upload_json_for(dir.path(), &[("a.js", &version_b)], "shop", "main");
+    let (status, _) = upload(&db, &disabled).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let created = ok(
+        &app,
+        with_body(
+            "POST",
+            "/api/quality-gates",
+            &ada,
+            json!({
+                "name": "Fuzzy",
+                "conditions": [{
+                    "metric": "new_fuzzy_duplicated_lines_density",
+                    "op": "gt",
+                    "threshold": 5.0
+                }]
+            }),
+        ),
+    )
+    .await;
+    let id = created["id"].as_i64().unwrap();
+    ok(
+        &app,
+        with_body(
+            "PATCH",
+            "/api/projects/shop/settings",
+            &ada,
+            json!({"qualityGate": id}),
+        ),
+    )
+    .await;
+    let p = ok(&app, get_as("/api/projects/shop", &max)).await;
+    let condition = &p["gate"]["conditions"][0];
+    assert_eq!(condition["label"], "Fuzzy duplication on new code > 5%");
+    assert_eq!(condition["metric"], "new_fuzzy_duplicated_lines_density");
+    assert_eq!(
+        (&condition["actual"], &condition["status"]),
+        (&Value::Null, &json!("no_data"))
+    );
+    assert!(
+        condition["reason"].as_str().unwrap().contains("disabled"),
+        "{condition}"
+    );
+    assert_eq!(p["gate"]["state"], "partial");
+
+    // Enabled with zero is data (0.0), not null/no_data, and passes > 5.
+    let mut zero = upload_json_for(dir.path(), &[("a.js", &version_c)], "shop", "main");
+    zero["report"]["measures"]["new_lines"] = json!(40.0);
+    zero["report"]["measures"]["new_fuzzy_duplicated_lines"] = json!(0.0);
+    zero["report"]["measures"]["new_fuzzy_duplicated_lines_density"] = json!(0.0);
+    let (status, answer) = upload(&db, &zero).await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    assert_eq!(answer["gate"]["passed"], true, "{answer}");
+    let p = ok(&app, get_as("/api/projects/shop", &max)).await;
+    let condition = &p["gate"]["conditions"][0];
+    assert_eq!(
+        (&condition["actual"], &condition["status"]),
+        (&json!(0.0), &json!("ok"))
+    );
+    assert_eq!(p["measures"]["newCode"]["fuzzyDuplicatedLines"], 0.0);
+    assert_eq!(p["measures"]["newCode"]["fuzzyDuplication"], 0.0);
+
+    // Over the threshold fails and names the fuzzy condition, not exact duplication.
+    let mut high = upload_json_for(dir.path(), &[("a.js", &version_d)], "shop", "main");
+    high["report"]["measures"]["new_lines"] = json!(40.0);
+    high["report"]["measures"]["new_fuzzy_duplicated_lines"] = json!(4.0);
+    high["report"]["measures"]["new_fuzzy_duplicated_lines_density"] = json!(20.0);
+    let (status, answer) = upload(&db, &high).await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    assert_eq!(answer["gate"]["passed"], false, "{answer}");
+    assert_eq!(
+        answer["gate"]["failing"],
+        json!(["Fuzzy duplication on new code > 5%"])
+    );
+
+    // Editing the gate rejudges the project's latest analysis at once.
+    ok(
+        &app,
+        with_body(
+            "PUT",
+            &format!("/api/quality-gates/{id}"),
+            &ada,
+            json!({
+                "name": "Fuzzy",
+                "conditions": [{
+                    "metric": "new_fuzzy_duplicated_lines_density",
+                    "op": "gt",
+                    "threshold": 30.0
+                }]
+            }),
+        ),
+    )
+    .await;
+    let p = ok(&app, get_as("/api/projects/shop", &max)).await;
+    assert_eq!(p["gate"]["state"], "passed");
+    assert_eq!(
+        p["gate"]["conditions"][0]["label"],
+        "Fuzzy duplication on new code > 30%"
+    );
+    assert_eq!(p["gate"]["conditions"][0]["actual"], 20.0);
+}

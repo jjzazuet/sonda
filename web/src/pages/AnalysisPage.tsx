@@ -1,9 +1,11 @@
 import { useState } from 'react'
 import { Link, useParams } from 'react-router'
 import { useApi, useAsync } from '@/api/hooks'
-import type { AnalysisChanges, AnalysisDetail, Decoration, MeasureSet, Severity } from '@/api/types'
+import type { AnalysisChanges, AnalysisDetail, Decoration, FuzzyDuplication, FuzzyLocation, MeasureSet, Severity } from '@/api/types'
 import { AppShell } from '@/components/shell/AppShell'
-import { Segmented } from '@/components/sonda/controls'
+import { CodeViewer } from '@/components/sonda/CodeViewer'
+import { Button, Segmented } from '@/components/sonda/controls'
+import { Drawer } from '@/components/sonda/Drawer'
 import { GateConditions, GateSource } from '@/components/sonda/gate'
 import { Card, MetricGrid, Mono } from '@/components/sonda/layout'
 import { GateStatus, SeverityGlyph } from '@/components/sonda/status'
@@ -79,6 +81,8 @@ function Analysis({ a }: Readonly<{ a: AnalysisDetail }>) {
         </Card>
         <Measures a={a} />
       </div>
+
+      <FuzzyDuplications a={a} />
 
       {a.warnings.length > 0 && <Warnings warnings={a.warnings} />}
 
@@ -175,7 +179,7 @@ function Measures({ a }: Readonly<{ a: AnalysisDetail }>) {
   const m: MeasureSet = a.measures[scope]
   const count = (v: number | null) => (v == null ? '—' : formatNumber(v))
   const pct = (v: number | null) => (v == null ? '—' : `${v.toFixed(1)}%`)
-  const tiles = [
+  const tiles: { label: string; value: string; color?: string; sub?: string }[] = [
     { label: 'Bugs', value: count(m.bugs) },
     { label: 'Vulnerabilities', value: count(m.vulnerabilities) },
     { label: 'Code smells', value: count(m.codeSmells) },
@@ -183,6 +187,15 @@ function Measures({ a }: Readonly<{ a: AnalysisDetail }>) {
     { label: 'Duplication', value: pct(m.duplication) },
     { label: 'Debt', value: m.debtMinutes == null ? '—' : formatDebt(m.debtMinutes) },
   ]
+  // Only scans that enabled fuzzy detection have these; old/disabled scans
+  // show no tile rather than a fake zero or "no data".
+  if (m.fuzzyDuplication != null || m.fuzzyDuplicatedLines != null) {
+    tiles.push({
+      label: 'Fuzzy duplication',
+      value: pct(m.fuzzyDuplication),
+      sub: m.fuzzyDuplicatedLines == null ? 'advisory' : `${formatNumber(m.fuzzyDuplicatedLines)} lines`,
+    })
+  }
   return (
     <Card
       id="measures"
@@ -207,10 +220,138 @@ function Measures({ a }: Readonly<{ a: AnalysisDetail }>) {
             <span className="font-mono text-[20px] leading-tight" style={{ color: t.color }}>
               {t.value}
             </span>
+            {t.sub && <span className="text-xs text-fg-faint">{t.sub}</span>}
           </div>
         ))}
       </MetricGrid>
     </Card>
+  )
+}
+
+/** Advisory fuzzy near-duplicate warnings (ADR-0042, ADR-0043), kept apart from exact duplication. */
+function FuzzyDuplications({ a }: Readonly<{ a: AnalysisDetail }>) {
+  const [open, setOpen] = useState<FuzzyDuplication | null>(null)
+  const entries = a.fuzzyDuplications ?? []
+  if (entries.length === 0) return null
+  return (
+    <>
+      <Card
+        id="fuzzy-duplications"
+        padded={false}
+        title={
+          <span className="flex items-baseline gap-2">
+            Fuzzy near-duplicates <Mono className="text-[12px] font-normal text-fg-faint">{formatNumber(entries.length)}</Mono>
+          </span>
+        }
+        subtitle="Read-only advisory warnings, separate from exact duplication; they only affect the gate when a fuzzy duplication condition is configured"
+      >
+        <ul className="m-0 list-none p-0">
+          {entries.map((d, i) => (
+            <li
+              key={`${d.copy.path}:${d.copy.startLine}:${i}`}
+              className="grid grid-cols-1 items-start gap-3 border-t border-line px-5 py-3 text-[13px] min-[900px]:grid-cols-[minmax(0,1fr)_auto]"
+            >
+              <div className="flex min-w-0 flex-col gap-1.5">
+                <span className="text-[12.5px] font-semibold text-warn">{d.similarityPercent.toFixed(1)}% similar · advisory</span>
+                <div className="grid grid-cols-1 gap-1.5 min-[700px]:grid-cols-2">
+                  <FuzzyLocationLine kind="Original" loc={d.original} />
+                  <FuzzyLocationLine kind="Copy" loc={d.copy} />
+                </div>
+              </div>
+              <Button onClick={() => setOpen(d)}>Show code</Button>
+            </li>
+          ))}
+        </ul>
+      </Card>
+      {open && <FuzzyCodeDrawer analysisId={a.id} entry={open} onClose={() => setOpen(null)} />}
+    </>
+  )
+}
+
+function FuzzyLocationLine({ kind, loc }: Readonly<{ kind: string; loc: FuzzyLocation }>) {
+  return (
+    <div className="flex min-w-0 flex-col gap-0.5">
+      <span className="micro-label">{kind}</span>
+      <span className="flex flex-wrap items-baseline gap-x-1.5 font-mono text-[11.5px]">
+        <span className="break-all text-fg select-all">{loc.path}</span>
+        <span className="text-fg-muted select-all">
+          lines {loc.startLine}–{loc.endLine}
+        </span>
+      </span>
+    </div>
+  )
+}
+
+/** Both sides of one fuzzy warning, fetched lazily when its drawer opens. */
+function FuzzyCodeDrawer({
+  analysisId,
+  entry,
+  onClose,
+}: Readonly<{ analysisId: number; entry: FuzzyDuplication; onClose: () => void }>) {
+  return (
+    <Drawer
+      eyebrow="Show code"
+      title="Fuzzy near-duplicate"
+      subtitle={`${entry.similarityPercent.toFixed(1)}% similar · advisory warning`}
+      width={1180}
+      onClose={onClose}
+    >
+      <div className="grid grid-cols-1 gap-3 min-[1000px]:grid-cols-2">
+        <FuzzySourcePanel analysisId={analysisId} kind="Original" location={entry.original} />
+        <FuzzySourcePanel analysisId={analysisId} kind="Copy" location={entry.copy} />
+      </div>
+    </Drawer>
+  )
+}
+
+function FuzzySourcePanel({
+  analysisId,
+  kind,
+  location,
+}: Readonly<{ analysisId: number; kind: string; location: FuzzyLocation }>) {
+  const api = useApi()
+  const source = useAsync(
+    () => api.analysisSource(analysisId, { path: location.path, start: location.startLine, end: location.endLine }),
+    [api, analysisId, location.path, location.startLine, location.endLine],
+  )
+  const unavailable = (source.state === 'error' && /^not found$/i.test(source.error.message)) || (source.state === 'ready' && source.data.lines.length === 0)
+  return (
+    <section aria-label={`${kind} source`} className="flex min-w-0 flex-col overflow-hidden rounded-lg bg-canvas edge">
+      <header className="flex flex-col gap-0.5 border-b border-line bg-panel-2 px-3 py-2">
+        <span className="micro-label">{kind}</span>
+        <span className="font-mono text-[11.5px] break-all select-all">{location.path}</span>
+        <span className="font-mono text-[11px] text-fg-faint">
+          lines {location.startLine}–{location.endLine}
+          {source.state === 'ready' && ` · ${languageLabel(source.data.language)}`}
+        </span>
+      </header>
+      {source.state === 'loading' && (
+        <>
+          <div aria-busy="true" className="sd-placeholder m-3 h-32 rounded-md bg-panel-2" />
+          <span className="sr-only">Loading {kind.toLowerCase()} source…</span>
+        </>
+      )}
+      {unavailable && <p className="m-0 px-3 py-4 text-[13px] text-fg-faint">Source unavailable for this file in this analysis.</p>}
+      {source.state === 'error' && !unavailable && (
+        <div role="alert" className="flex flex-col items-start gap-2 px-3 py-4 text-[13px]">
+          <span>
+            Could not load {kind.toLowerCase()} source: {source.error.message}
+          </span>
+          <Button onClick={source.retry}>Retry</Button>
+        </div>
+      )}
+      {source.state === 'ready' && source.data.lines.length > 0 && (
+        <>
+          {source.data.truncated && <p className="m-0 border-b border-line px-3 py-1.5 text-xs text-warn">Only the first part of this range is shown.</p>}
+          <CodeViewer
+            label={`${kind} source code`}
+            lines={source.data.lines}
+            highlighted={source.data.lines.map((l) => l.number)}
+            tone="warn"
+          />
+        </>
+      )}
+    </section>
   )
 }
 

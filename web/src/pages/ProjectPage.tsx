@@ -272,6 +272,20 @@ function Measures({ p, reload }: Readonly<{ p: ProjectDetail; reload: () => void
     { label: 'Duplication', value: pct(m.duplication), sub: fromScan('new_duplicated_lines_density') ? 'in lines the scan changed' : 'duplicated lines' },
     { label: 'Debt', value: m.debtMinutes == null ? '—' : formatDebt(m.debtMinutes), sub: 'to fix every issue', to: issues() },
   ]
+  // Only scans that enabled fuzzy detection have these; old/disabled scans
+  // get no tile at all.
+  if (m.fuzzyDuplication != null || m.fuzzyDuplicatedLines != null) {
+    const fuzzyFromScan = fromScan('new_fuzzy_duplicated_lines_density') || fromScan('new_fuzzy_duplicated_lines')
+    tiles.push({
+      label: 'Fuzzy duplication',
+      value: pct(m.fuzzyDuplication),
+      sub: fuzzyFromScan
+        ? 'fuzzy near-duplicates in lines the scan changed'
+        : m.fuzzyDuplicatedLines == null
+          ? 'advisory near-duplicates'
+          : `${formatNumber(m.fuzzyDuplicatedLines)} fuzzy lines`,
+    })
+  }
   return (
     <Card
       id="measures"
@@ -358,7 +372,7 @@ function NewCodeStart({ p, period, reload }: Readonly<{ p: ProjectDetail; period
           {period.sha.slice(0, 9)}
         </Link>{' '}
         ({shortDate(period.analyzedAt)}) are new; what was there then is accepted. Unless an admin sets the start, each new version
-        (<code className="text-xs">sonda upload --project-version</code>) starts it again. Coverage and duplication on new code come from the scan.
+        (<code className="text-xs">sonda upload --project-version</code>) starts it again. Coverage, duplication and fuzzy duplication on new code come from the scan.
       </p>
       {isAdmin && (
         <div className="flex flex-wrap items-center gap-2">
