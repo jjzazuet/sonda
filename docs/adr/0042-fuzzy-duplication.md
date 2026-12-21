@@ -195,9 +195,10 @@ duplication). No default gate condition is added.
 
 ### Out of scope
 
-Server ingestion/storage/API/web changes, baseline/suppression/issue
-projection/triage integration, Multi-root/grouped workspaces, and
-MinHash/LSH indexing are outside this change.
+Server ingestion/storage/API/web changes are covered separately in
+ADR-0043. Baseline/suppression/issue projection/triage integration,
+Multi-root/grouped workspaces, and MinHash/LSH indexing remain outside
+these changes.
 
 ## Consequences
 

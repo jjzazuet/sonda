@@ -148,14 +148,18 @@ returns a bounded excerpt of one file as that analysis stored it:
 `AnalysisPage` shows a read-only **Fuzzy near-duplicates** card
 (`id=fuzzy-duplications`) only when the analysis has entries. It states
 that the warnings are advisory and separate from exact duplication unless
-a fuzzy gate condition is configured, lists count, similarity percentage,
-full selectable original/copy paths and line ranges, and offers **Show
-code** per entry. That opens the existing `Drawer`, lazily fetching both
-ranges through `analysisSource` and showing Original and Copy panels
-side by side on wide screens and stacked on narrow ones, with path, range,
-language, loading, retryable errors and unavailable states. Displayed
-spans are highlighted with a generalized warn tone in `CodeViewer`, not a
-fake severity.
+a fuzzy gate condition is configured, and notes that similarity is
+computed on normalized tokens (100% means identical after the configured
+normalization, not necessarily byte-for-byte). Entries are grouped by
+their exact original span: the original is shown once with its copy count,
+and each copy keeps its own similarity percentage, full selectable path
+and line range, and **Show code** action. That opens the existing
+`Drawer`, lazily fetching both ranges through `analysisSource` and showing
+Original and Copy panels side by side on wide screens and stacked on
+narrow ones, with path, range, language, loading, retryable errors and
+unavailable states. Displayed spans are highlighted with a generalized
+warn tone in `CodeViewer`, not a fake severity; the scroll wrapper spans
+the longest line so row highlights continue across horizontal scrolling.
 
 Analysis and project pages show a **Fuzzy duplication** measure tile only
 when the value is non-null (line count and density on the analysis, and
