@@ -780,7 +780,10 @@ describe('Fuzzy near-duplicates', () => {
     expect(originalCode).toHaveTextContent('// synthetic source line 42')
     expect(copyCode).toHaveTextContent('// synthetic source line 77')
     // The whole displayed spans are highlighted, without faking a severity.
-    expect(originalCode.querySelectorAll('[data-highlighted]')).toHaveLength(17)
+    // Rows live in a scroll-width wrapper so highlights cover the full pane
+    // when scrolled horizontally.
+    expect(originalCode.firstElementChild).toHaveClass('w-max', 'min-w-full')
+    expect(originalCode.firstElementChild?.querySelectorAll('[data-highlighted]')).toHaveLength(17)
     expect(copyCode.querySelectorAll('[data-highlighted]')).toHaveLength(17)
     await user.click(within(dialog).getByRole('button', { name: 'Close' }))
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()

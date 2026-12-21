@@ -31,36 +31,40 @@ export function CodeViewer({
   const glyph = severity ? SEVERITY[severity].glyph : tone === 'warn' ? '◆' : '•'
   return (
     <section aria-label={label} className="overflow-auto bg-canvas py-2 font-mono text-[11.5px] leading-[1.85]">
-      {lines.map((line) => {
-        const hot = highlighted.includes(line.number)
-        return (
-          <div key={line.number} className="flex flex-col">
-            <div
-              className="flex"
-              data-highlighted={hot || undefined}
-              style={{
-                background: hot ? `color-mix(in oklch, ${color} 11%, transparent)` : 'transparent',
-                boxShadow: `inset 3px 0 0 ${hot ? color : 'transparent'}`,
-              }}
-            >
-              <span className="w-[66px] flex-none pr-3.5 text-right select-none" style={{ color: hot ? color : 'var(--sd-faint)' }}>
-                {line.number}
-              </span>
-              <span className="pr-5 whitespace-pre">
-                <Tokens tokens={line.tokens} />
-              </span>
-            </div>
-            {noteLine !== undefined && note !== undefined && line.number === noteLine && (
-              <div className="mx-5 mt-1.5 mb-2 ml-[66px] flex gap-2.5 rounded-lg bg-panel-2 px-3 py-2.5 font-sans text-[13px] leading-[1.45] whitespace-normal edge-strong">
-                <span aria-hidden="true" className="pt-[3px] text-[10px]" style={{ color }}>
-                  {glyph}
+      {/* At least the viewport width and as wide as the longest line, so row
+          highlights cover the whole scrollable width. */}
+      <div className="w-max min-w-full">
+        {lines.map((line) => {
+          const hot = highlighted.includes(line.number)
+          return (
+            <div key={line.number} className="flex flex-col">
+              <div
+                className="flex"
+                data-highlighted={hot || undefined}
+                style={{
+                  background: hot ? `color-mix(in oklch, ${color} 11%, transparent)` : 'transparent',
+                  boxShadow: `inset 3px 0 0 ${hot ? color : 'transparent'}`,
+                }}
+              >
+                <span className="w-[66px] flex-none pr-3.5 text-right select-none" style={{ color: hot ? color : 'var(--sd-faint)' }}>
+                  {line.number}
                 </span>
-                <span>{note}</span>
+                <span className="pr-5 whitespace-pre">
+                  <Tokens tokens={line.tokens} />
+                </span>
               </div>
-            )}
-          </div>
-        )
-      })}
+              {noteLine !== undefined && note !== undefined && line.number === noteLine && (
+                <div className="mx-5 mt-1.5 mb-2 ml-[66px] flex max-w-[720px] gap-2.5 rounded-lg bg-panel-2 px-3 py-2.5 font-sans text-[13px] leading-[1.45] whitespace-normal edge-strong">
+                  <span aria-hidden="true" className="pt-[3px] text-[10px]" style={{ color }}>
+                    {glyph}
+                  </span>
+                  <span>{note}</span>
+                </div>
+              )}
+            </div>
+          )
+        })}
+      </div>
     </section>
   )
 }
