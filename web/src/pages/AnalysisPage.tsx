@@ -228,11 +228,38 @@ function Measures({ a }: Readonly<{ a: AnalysisDetail }>) {
   )
 }
 
+type FuzzyGroup = { original: FuzzyLocation; copies: FuzzyDuplication[] }
+
+/** Copies sharing the exact same original span, in first-occurrence order. */
+function groupFuzzyDuplications(entries: FuzzyDuplication[]): FuzzyGroup[] {
+  const groups: FuzzyGroup[] = []
+  const byOriginal = new Map<string, FuzzyGroup>()
+  for (const entry of entries) {
+    const key = JSON.stringify([entry.original.path, entry.original.startLine, entry.original.endLine])
+    let group = byOriginal.get(key)
+    if (!group) {
+      group = { original: entry.original, copies: [] }
+      byOriginal.set(key, group)
+      groups.push(group)
+    }
+    group.copies.push(entry)
+  }
+  return groups
+}
+
+/** "1 copy", or "N copies", with one clear score or a differing-similarity label. */
+function fuzzyGroupSummary(copies: FuzzyDuplication[]): string {
+  const count = copies.length === 1 ? '1 copy' : `${copies.length} copies`
+  const scores = new Set(copies.map((c) => c.similarityBps))
+  return scores.size === 1 ? `${count} · ${copies[0].similarityPercent.toFixed(1)}% similar` : `${count} · differing similarity`
+}
+
 /** Advisory fuzzy near-duplicate warnings (ADR-0042, ADR-0043), kept apart from exact duplication. */
 function FuzzyDuplications({ a }: Readonly<{ a: AnalysisDetail }>) {
   const [open, setOpen] = useState<FuzzyDuplication | null>(null)
   const entries = a.fuzzyDuplications ?? []
   if (entries.length === 0) return null
+  const groups = groupFuzzyDuplications(entries)
   return (
     <>
       <Card
@@ -245,20 +272,34 @@ function FuzzyDuplications({ a }: Readonly<{ a: AnalysisDetail }>) {
         }
         subtitle="Read-only advisory warnings, separate from exact duplication; they only affect the gate when a fuzzy duplication condition is configured"
       >
+        <p className="m-0 px-5 pb-3 text-xs text-fg-muted">
+          Similarity is computed on normalized tokens: 100% means identical after the configured normalization (for example, identifiers or literals
+          replaced), not necessarily byte-for-byte identical.
+        </p>
         <ul className="m-0 list-none p-0">
-          {entries.map((d, i) => (
+          {groups.map((g) => (
             <li
-              key={`${d.copy.path}:${d.copy.startLine}:${i}`}
-              className="grid grid-cols-1 items-start gap-3 border-t border-line px-5 py-3 text-[13px] min-[900px]:grid-cols-[minmax(0,1fr)_auto]"
+              key={JSON.stringify([g.original.path, g.original.startLine, g.original.endLine])}
+              className="flex flex-col gap-2 border-t border-line px-5 py-3 text-[13px]"
             >
-              <div className="flex min-w-0 flex-col gap-1.5">
-                <span className="text-[12.5px] font-semibold text-warn">{d.similarityPercent.toFixed(1)}% similar · advisory</span>
-                <div className="grid grid-cols-1 gap-1.5 min-[700px]:grid-cols-2">
-                  <FuzzyLocationLine kind="Original" loc={d.original} />
-                  <FuzzyLocationLine kind="Copy" loc={d.copy} />
-                </div>
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <FuzzyLocationLine kind="Original" loc={g.original} />
+                <span className="text-xs text-fg-muted">{fuzzyGroupSummary(g.copies)}</span>
               </div>
-              <Button onClick={() => setOpen(d)}>Show code</Button>
+              <ul className="m-0 flex list-none flex-col gap-2 border-l border-line pl-3">
+                {g.copies.map((d, i) => (
+                  <li
+                    key={`${d.copy.path}:${d.copy.startLine}:${d.copy.endLine}:${i}`}
+                    className="grid grid-cols-1 items-start gap-2 min-[900px]:grid-cols-[minmax(0,1fr)_auto]"
+                  >
+                    <div className="flex min-w-0 flex-col gap-1">
+                      <span className="text-[12.5px] font-semibold text-warn">{d.similarityPercent.toFixed(1)}% similar · advisory</span>
+                      <FuzzyLocationLine kind="Copy" loc={d.copy} />
+                    </div>
+                    <Button onClick={() => setOpen(d)}>Show code</Button>
+                  </li>
+                ))}
+              </ul>
             </li>
           ))}
         </ul>

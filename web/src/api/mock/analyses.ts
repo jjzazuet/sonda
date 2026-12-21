@@ -138,6 +138,21 @@ export function analysisDetail(id: number): AnalysisDetail | null {
               similarityBps: 8000,
               similarityPercent: 80.0,
             },
+            {
+              level: 'warning' as const,
+              original: {
+                path: 'src/main/java/com/acme/billing/InvoiceCalculator.java',
+                startLine: 42,
+                endLine: 58,
+              },
+              copy: {
+                path: 'src/main/java/com/acme/billing/InvoiceValidator.java',
+                startLine: 11,
+                endLine: 25,
+              },
+              similarityBps: 9250,
+              similarityPercent: 92.5,
+            },
           ],
         }
       : {}),
