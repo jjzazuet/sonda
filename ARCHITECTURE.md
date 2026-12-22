@@ -18,6 +18,7 @@ sonda_core::run
        │     parse (time budget) → query rules (time budget) → complexity,
        │     length, parameters → lines, comments, tokens, TODOs → suppressions
        └─ duplication::detect   rolling hash over every file's token stream
+          └─ duplication::detect_fuzzy  optional normalized-token pass (ADR-0042)
   measures::compute        → project metrics, overall and on new code
   gate::evaluate           → pass/fail per condition
 report::build / render     → text, JSON, SARIF
@@ -48,7 +49,7 @@ The `architecture` tests in `crates/sonda-core/src/lib.rs` enforce this.
 | Infrastructure | `scanner.rs`, `git.rs`, `worker.rs`, `upload.rs` | Filesystem walk and capped reads (sources and lockfiles), coverage files, git object reads, the analysis worker pool and its protocol, reading and checking sources for `sonda upload` (no networking: the CLI's `upload.rs` does the HTTP) |
 | Domain | `analysis.rs` | One file: parse, rules, complexity, metrics, tokens, suppressions |
 | | `rules/` | Rule catalog (`catalog/`, one file per language) and compiled queries (`RuleSet`) |
-| | `duplication.rs` | Cross-file copy-paste detection |
+| | `duplication.rs` | Cross-file exact copy-paste detection and optional fuzzy near-duplicates (ADR-0042) |
 | | `newcode.rs`, `coverage.rs` | Changed-line diff, LCOV parsing |
 | | `project.rs`, `measures.rs`, `gate.rs` | Analysis result, metrics, quality gate |
 | | `config.rs` | Configuration types, parsing and validation |
@@ -85,7 +86,8 @@ proven otherwise ([SECURITY.md](SECURITY.md)):
 - Discovered files are sorted before analysis, and rayon's `collect` keeps
   that order.
 - Issues are sorted on all their fields, and warnings are sorted.
-- Token hashes use FNV-1a, which is stable across Rust releases.
+- Token hashes (exact and fuzzy-normalized) use FNV-1a, which is stable
+  across Rust releases.
 - `HashMap`s are only used for lookups, never iterated into output.
 - `scanner::tests::reports_are_deterministic` feeds the pipeline in two
   orders, with one and four threads.

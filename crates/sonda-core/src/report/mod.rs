@@ -43,6 +43,9 @@ pub struct Report<'a> {
     pub gate: &'a GateResult,
     pub files: Vec<FileReport<'a>>,
     pub duplications: Vec<DuplicationReport<'a>>,
+    /// Opt-in fuzzy near-duplicates (ADR-0042); omitted when disabled or empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fuzzy_duplications: Vec<FuzzyDuplicationReport<'a>>,
     pub issues: Vec<&'a Issue>,
     /// From the project's lockfiles (ADR-0009).
     pub dependencies: &'a [Dependency],
@@ -137,6 +140,17 @@ pub struct DuplicationReport<'a> {
     pub copy: Location<'a>,
 }
 
+/// One fuzzy near-duplicate warning. `similarity_bps` is canonical;
+/// `similarity_percent` is derived from it by one helper.
+#[derive(Serialize)]
+pub struct FuzzyDuplicationReport<'a> {
+    pub level: &'static str,
+    pub original: Location<'a>,
+    pub copy: Location<'a>,
+    pub similarity_bps: u32,
+    pub similarity_percent: f64,
+}
+
 #[derive(Serialize)]
 pub struct Location<'a> {
     pub path: &'a str,
@@ -215,6 +229,23 @@ pub fn build(outcome: &Outcome, only_new: bool) -> Report<'_> {
             copy: loc(b.copy),
         })
         .collect();
+    let fuzzy_duplications = scan
+        .fuzzy
+        .as_ref()
+        .map(|fuzzy| {
+            fuzzy
+                .blocks
+                .iter()
+                .map(|b| FuzzyDuplicationReport {
+                    level: "warning",
+                    original: loc(b.original),
+                    copy: loc(b.copy),
+                    similarity_bps: b.similarity_bps,
+                    similarity_percent: crate::duplication::similarity_percent(b.similarity_bps),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let issues = scan
         .files
         .iter()
@@ -232,6 +263,7 @@ pub fn build(outcome: &Outcome, only_new: bool) -> Report<'_> {
         gate: &outcome.gate,
         files,
         duplications,
+        fuzzy_duplications,
         issues,
         dependencies: &scan.dependencies,
         vulnerabilities: scan.vulnerabilities.as_deref(),

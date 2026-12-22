@@ -247,6 +247,252 @@ async fn tampered_uploads_are_rejected_and_store_nothing() {
 }
 
 #[tokio::test]
+async fn fuzzy_duplications_are_validated_and_stored() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    db::migrate(&db.pool).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let source: String = (1..=10).map(|i| format!("let v{i} = {i};\n")).collect();
+    let base = upload_json(dir.path(), &[("a.js", &source)], "main");
+
+    // Absent from the report stays null in storage, and [] in the API.
+    let (status, summary) = upload(&db, &base).await;
+    assert_eq!(status, StatusCode::CREATED, "{summary}");
+    let id = summary["analysis_id"].as_i64().unwrap();
+    let stored: Option<Value> =
+        sqlx::query_scalar("SELECT fuzzy_duplications FROM analyses WHERE id = $1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, None);
+    let detail = common::analysis_detail(&db, id).await;
+    assert_eq!(detail["fuzzyDuplications"], serde_json::json!([]));
+
+    // A valid entry round-trips normalized, with bps as the canonical score.
+    let entry = serde_json::json!({
+        "level": "warning",
+        "original": { "path": "a.js", "start_line": 1, "end_line": 4 },
+        "copy": { "path": "a.js", "start_line": 7, "end_line": 10 },
+        "similarity_bps": 8888,
+        "similarity_percent": 88.88
+    });
+    let mut body = base.clone();
+    body["report"]["fuzzy_duplications"] = serde_json::json!([entry]);
+    let (status, summary) = upload(&db, &body).await;
+    assert_eq!(status, StatusCode::CREATED, "{summary}");
+    let id = summary["analysis_id"].as_i64().unwrap();
+    let detail = common::analysis_detail(&db, id).await;
+    assert_eq!(
+        detail["fuzzyDuplications"],
+        serde_json::json!([{
+            "level": "warning",
+            "original": { "path": "a.js", "startLine": 1, "endLine": 4 },
+            "copy": { "path": "a.js", "startLine": 7, "endLine": 10 },
+            "similarityBps": 8888,
+            "similarityPercent": 88.88
+        }])
+    );
+    assert_eq!(
+        detail["warnings"],
+        serde_json::json!([]),
+        "not diagnostic warnings"
+    );
+
+    // A present empty array is distinct from an absent field in storage.
+    let mut body = base.clone();
+    body["report"]["fuzzy_duplications"] = serde_json::json!([]);
+    let (status, summary) = upload(&db, &body).await;
+    assert_eq!(status, StatusCode::CREATED, "{summary}");
+    let id = summary["analysis_id"].as_i64().unwrap();
+    let stored: Option<Value> =
+        sqlx::query_scalar("SELECT fuzzy_duplications FROM analyses WHERE id = $1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, Some(serde_json::json!([])));
+
+    // Malformed entries are 422 and store nothing.
+    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM analyses")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    type Case<'a> = Box<dyn Fn(&mut Value) + 'a>;
+    let cases: Vec<(&str, Case<'_>)> = vec![
+        (
+            "must be an array",
+            Box::new(|b| b["report"]["fuzzy_duplications"] = "x".into()),
+        ),
+        (
+            "too many",
+            Box::new(|b| {
+                b["report"]["fuzzy_duplications"] = Value::Array(vec![entry.clone(); 10_001]);
+            }),
+        ),
+        (
+            "level",
+            Box::new(|b| {
+                b["report"]["fuzzy_duplications"] = serde_json::json!([{
+                    "level": "info",
+                    "original": entry["original"], "copy": entry["copy"],
+                    "similarity_bps": 8888, "similarity_percent": 88.88
+                }]);
+            }),
+        ),
+        (
+            "not in the report",
+            Box::new(|b| {
+                b["report"]["fuzzy_duplications"] = serde_json::json!([{
+                    "level": "warning",
+                    "original": { "path": "other.js", "start_line": 1, "end_line": 2 },
+                    "copy": entry["copy"],
+                    "similarity_bps": 8888, "similarity_percent": 88.88
+                }]);
+            }),
+        ),
+        (
+            "unsafe path",
+            Box::new(|b| {
+                b["report"]["fuzzy_duplications"] = serde_json::json!([{
+                    "level": "warning",
+                    "original": { "path": "../a.js", "start_line": 1, "end_line": 2 },
+                    "copy": entry["copy"],
+                    "similarity_bps": 8888, "similarity_percent": 88.88
+                }]);
+            }),
+        ),
+        (
+            "outside the file",
+            Box::new(|b| {
+                b["report"]["fuzzy_duplications"] = serde_json::json!([{
+                    "level": "warning",
+                    "original": { "path": "a.js", "start_line": 0, "end_line": 2 },
+                    "copy": entry["copy"],
+                    "similarity_bps": 8888, "similarity_percent": 88.88
+                }]);
+            }),
+        ),
+        (
+            "outside the file",
+            Box::new(|b| {
+                b["report"]["fuzzy_duplications"] = serde_json::json!([{
+                    "level": "warning",
+                    "original": { "path": "a.js", "start_line": 5, "end_line": 4 },
+                    "copy": entry["copy"],
+                    "similarity_bps": 8888, "similarity_percent": 88.88
+                }]);
+            }),
+        ),
+        (
+            "outside the file",
+            Box::new(|b| {
+                b["report"]["fuzzy_duplications"] = serde_json::json!([{
+                    "level": "warning",
+                    "original": { "path": "a.js", "start_line": 1, "end_line": 11 },
+                    "copy": entry["copy"],
+                    "similarity_bps": 8888, "similarity_percent": 88.88
+                }]);
+            }),
+        ),
+        (
+            "similarity_bps",
+            Box::new(|b| {
+                b["report"]["fuzzy_duplications"] = serde_json::json!([{
+                    "level": "warning",
+                    "original": entry["original"], "copy": entry["copy"],
+                    "similarity_bps": 10_001, "similarity_percent": 100.0
+                }]);
+            }),
+        ),
+        (
+            "similarity_bps",
+            Box::new(|b| {
+                b["report"]["fuzzy_duplications"] = serde_json::json!([{
+                    "level": "warning",
+                    "original": entry["original"], "copy": entry["copy"],
+                    "similarity_bps": -1, "similarity_percent": 0.0
+                }]);
+            }),
+        ),
+        (
+            "similarity_percent",
+            Box::new(|b| {
+                b["report"]["fuzzy_duplications"] = serde_json::json!([{
+                    "level": "warning",
+                    "original": entry["original"], "copy": entry["copy"],
+                    "similarity_bps": 8888, "similarity_percent": 90.0
+                }]);
+            }),
+        ),
+        (
+            "malformed",
+            Box::new(|b| {
+                b["report"]["fuzzy_duplications"] = serde_json::json!([{}]);
+            }),
+        ),
+    ];
+    for (expected, tamper) in cases {
+        let mut bad = base.clone();
+        tamper(&mut bad);
+        let (status, json) = upload(&db, &bad).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{expected}: {json}"
+        );
+        let error = json["error"].as_str().unwrap();
+        assert!(
+            error.contains(expected),
+            "expected {expected:?} in {error:?}"
+        );
+    }
+    let after: i64 = sqlx::query_scalar("SELECT count(*) FROM analyses")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(after, before, "rejected uploads store nothing");
+}
+
+#[tokio::test]
+async fn fuzzy_measures_are_stored_in_measures_and_preserved_by_recount() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    db::migrate(&db.pool).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut body = upload_json(dir.path(), &[("a.js", "var x = 1;\n")], "main");
+    body["report"]["measures"]["fuzzy_duplicated_lines"] = 4.0.into();
+    body["report"]["measures"]["fuzzy_duplicated_lines_density"] = 25.0.into();
+    body["report"]["measures"]["new_fuzzy_duplicated_lines"] = 4.0.into();
+    body["report"]["measures"]["new_fuzzy_duplicated_lines_density"] = 25.0.into();
+    let (status, summary) = upload(&db, &body).await;
+    assert_eq!(status, StatusCode::CREATED, "{summary}");
+    let id = summary["analysis_id"].as_i64().unwrap();
+    let detail = common::analysis_detail(&db, id).await;
+    assert_eq!(detail["measures"]["overall"]["fuzzyDuplicatedLines"], 4.0);
+    assert_eq!(detail["measures"]["overall"]["fuzzyDuplication"], 25.0);
+    assert_eq!(detail["measures"]["newCode"]["fuzzyDuplicatedLines"], 4.0);
+    assert_eq!(detail["measures"]["newCode"]["fuzzyDuplication"], 25.0);
+
+    // Another upload to main refreshes and recounts the latest analysis.
+    let mut next = upload_json(dir.path(), &[("a.js", "var x = 1;\n")], "main");
+    next["report"]["measures"]["fuzzy_duplicated_lines"] = 1.0.into();
+    next["report"]["measures"]["fuzzy_duplicated_lines_density"] = 5.0.into();
+    next["report"]["measures"]["new_fuzzy_duplicated_lines"] = 1.0.into();
+    next["report"]["measures"]["new_fuzzy_duplicated_lines_density"] = 5.0.into();
+    let (status, summary) = upload(&db, &next).await;
+    assert_eq!(status, StatusCode::CREATED, "{summary}");
+    let next_id = summary["analysis_id"].as_i64().unwrap();
+    let detail = common::analysis_detail(&db, next_id).await;
+    assert_eq!(detail["measures"]["overall"]["fuzzyDuplicatedLines"], 1.0);
+    assert_eq!(detail["measures"]["overall"]["fuzzyDuplication"], 5.0);
+    assert_eq!(detail["measures"]["newCode"]["fuzzyDuplicatedLines"], 1.0);
+    assert_eq!(detail["measures"]["newCode"]["fuzzyDuplication"], 5.0);
+}
+
+#[tokio::test]
 async fn concurrent_uploads_to_a_branch_all_land() {
     // Uploads to one branch run one at a time, and so must what each does
     // after (new code, counts): unlocked, those updated the same issues in a

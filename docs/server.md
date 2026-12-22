@@ -157,6 +157,19 @@ analysis gets a warning to upgrade the server. An issue from a rule the
 server doesn't know is still refused, with the whole upload: upgrade the
 server before the CLI.
 
+The report's optional `fuzzy_duplications` warnings
+([ADR-0042](adr/0042-fuzzy-duplication.md),
+[ADR-0043](adr/0043-fuzzy-duplication-server.md)) are stored with the
+analysis after validation: at most 10,000 entries, each at level
+`warning`, with safe relative paths that exist in the report, line ranges
+within the file's reported `lines`, `similarity_bps` in 0-10000, and a
+finite `similarity_percent` consistent with `bps / 100.0`. `similarity_bps`
+is canonical: the server stores the percentage derived from it. Malformed
+entries are a `422`, like other invalid uploads, and store nothing. A
+report without the field (fuzzy detection disabled, or an older CLI)
+stores null; a present empty array is kept distinct. They are not issues
+or diagnostic warnings, and don't affect issue tracking or baselines.
+
 `POST /api/analyses` needs `Authorization: Bearer <token>`. It takes the JSON
 `sonda upload` sends, gzipped or plain, up to 128 MiB as sent and 800 MiB
 uncompressed. It answers `201` with
@@ -611,7 +624,13 @@ The project and analysis pages say which gate judged a result
 
 `GET /api/gates` lists them all: the default first, then server gates
 (even those no project uses yet), then the rest by how many projects use
-them. It also lists the `metrics` a condition can test.
+them. It also lists the `metrics` a condition can test. The four fuzzy
+metrics are included with explicit labels: **Fuzzy duplicated lines**,
+**Fuzzy duplication** (percent), **Fuzzy duplicated lines on new code**
+and **Fuzzy duplication on new code** (percent). Conditions on them are
+`no_data` with a fuzzy-disabled reason when the scan lacks the metric, and
+`ignored` with fewer than 20 new lines on new code, exactly as in the CLI;
+enabled zero values remain `0.0`. There is no default fuzzy condition.
 
 | Endpoint | |
 |---|---|
@@ -1016,8 +1035,13 @@ view, as in SonarQube: a **new code period** that starts at an analysis
   covered lines among the changed lines the coverage reports list. Reports
   from older CLIs don't carry it per file, so their scan's value stays.
 - **Duplication on new code** keeps the scan's value, because the server
-  has no per-line data for it. The project page says which values come
-  from the scan.
+  has no per-line data for it. **Fuzzy duplication on new code**
+  (`new_fuzzy_duplicated_lines` and
+  `new_fuzzy_duplicated_lines_density`) does the same and is listed in
+  `newCodePeriod.fromScan` alongside it; the server's refresh and recount
+  preserve all four fuzzy measures already stored in `measures`. The
+  project page says which values come from the scan. Old/disabled scans
+  have null fuzzy measures, while enabled zero stays `0.0`.
 - **Admins can move the start** to a later analysis of the main branch, for
   example after a cleanup: `PUT /api/projects/{key}/new-code` with
   `{"analysis": id}`. That start wins over versions until an admin sends
@@ -1129,15 +1153,36 @@ last imported.
 
 `GET /api/analyses/{id}` is one analysis. It returns:
 - the gate's conditions;
-- the measures, overall and on new code;
+- the measures, overall and on new code, including the nullable
+  `fuzzyDuplicatedLines` and `fuzzyDuplication` values when the scan
+  enabled fuzzy duplication, and null on old/disabled scans;
 - the files analyzed, per language, and the components;
 - the warnings the CLI reported (skipped files, syntax errors, timeouts);
+- `fuzzyDuplications`: advisory near-duplicate warnings as
+  `{level, original: {path, startLine, endLine}, copy: {...},
+  similarityBps, similarityPercent}` (camelCase), with the percentage
+  derived from the canonical basis points; `[]` for old analyses or scans
+  without fuzzy detection;
 - the issues it introduced and the issues it fixed, with exact counts per
   severity and the 50 most severe listed;
 - the previous and next analyses on the same branch;
 - `ruleSettings`: the `[rules]` settings of `sonda.toml` the scan ran
   with (`disabled`, `enabled` and `severity`), or null for an upload from
   an older `sonda` that didn't send them (ADR-0016).
+
+`GET /api/analyses/{id}/source?path=<file>&start=<line>&end=<line>` returns
+a stored file's line range as that analysis saw it:
+`{path, language, startLine, endLine, lines, truncated}` (camelCase).
+Each line is `{number, tokens: [{text, role}]}`, highlighted by the
+server's lexer when it reads the language and plain otherwise. It reads
+only that analysis's stored `analysis_files` and `sources`, never the
+filesystem, and follows the same read authentication as the other
+`/api/analyses` routes. `start` is at least 1 and `end` at least `start`
+(`400` otherwise); a missing analysis or file is `404`. At most 500 lines
+are returned, the end is clamped to the file's length, and `truncated`
+says when the request was cut by the cap or file end. The web app uses it
+for **Show code** on a fuzzy warning, opening Original and Copy panels in
+the drawer ([ADR-0043](adr/0043-fuzzy-duplication-server.md)).
 
 A branch's first analysis is its **baseline**: its issues are what was
 there, not new.

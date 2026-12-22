@@ -47,6 +47,7 @@ pub fn render(r: &Report) -> String {
     let mut out = String::new();
     write_issues(&mut out, r);
     write_duplications(&mut out, r);
+    write_fuzzy_duplications(&mut out, r);
     write_vulnerabilities(&mut out, r);
     write_warnings(&mut out, r);
     write_baseline(&mut out, r);
@@ -98,6 +99,27 @@ fn write_duplications(out: &mut String, r: &Report) {
                 d.original.end_line
             );
         }
+    }
+}
+
+/// Fuzzy near-duplicate warnings, separate from diagnostic scan warnings.
+fn write_fuzzy_duplications(out: &mut String, r: &Report) {
+    if r.fuzzy_duplications.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "\nFuzzy duplicated blocks (warnings)");
+    for d in &r.fuzzy_duplications {
+        let _ = writeln!(
+            out,
+            "  warning {}:{}-{}  similar to  {}:{}-{}  (similarity {:.2}%)",
+            terminal_safe(d.copy.path),
+            d.copy.start_line,
+            d.copy.end_line,
+            terminal_safe(d.original.path),
+            d.original.start_line,
+            d.original.end_line,
+            d.similarity_percent
+        );
     }
 }
 
@@ -187,6 +209,14 @@ fn write_summary(out: &mut String, r: &Report) {
         pct(Metric::NewCoverage),
         format_minutes(m(Metric::DebtMinutes).unwrap_or(0.0) as u64)
     );
+    if m(Metric::FuzzyDuplicatedLines).is_some() {
+        let _ = writeln!(
+            out,
+            "  Fuzzy duplication {} (new code {})",
+            pct(Metric::FuzzyDuplicatedLinesDensity),
+            pct(Metric::NewFuzzyDuplicatedLinesDensity)
+        );
+    }
 }
 
 /// How many dependencies, by ecosystem, and how many are vulnerable.

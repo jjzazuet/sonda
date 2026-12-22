@@ -75,6 +75,11 @@ metrics! {
     // reference: added or upgraded into a vulnerable version.
     NewVulnerableDependencies => "new_vulnerable_dependencies",
     NewSevereVulnerableDependencies => "new_severe_vulnerable_dependencies",
+    // Opt-in fuzzy near-duplicates (ADR-0042): present only when enabled.
+    FuzzyDuplicatedLines => "fuzzy_duplicated_lines",
+    FuzzyDuplicatedLinesDensity => "fuzzy_duplicated_lines_density",
+    NewFuzzyDuplicatedLines => "new_fuzzy_duplicated_lines",
+    NewFuzzyDuplicatedLinesDensity => "new_fuzzy_duplicated_lines_density",
 }
 
 /// A quality-gate condition: the gate fails when `metric <op> threshold` holds.

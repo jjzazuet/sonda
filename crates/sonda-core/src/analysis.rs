@@ -1,5 +1,5 @@
-use crate::config::Config;
-use crate::lang::{Lang, Syntax};
+use crate::config::{Config, Normalization};
+use crate::lang::{Lang, Syntax, TokenClass};
 use crate::model::{Category, Digest, FileMetrics, Fingerprint, Issue, Sha256};
 use crate::rules::{self, ActiveRule, Check, Filter, RuleSet};
 use crate::semantic;
@@ -10,10 +10,13 @@ use std::ops::ControlFlow;
 use std::time::Instant;
 use tree_sitter::{Node, ParseOptions, Parser, QueryCursor, QueryCursorOptions, StreamingIterator};
 
-/// A source token for duplication detection: hash of its text and its 1-based line.
+/// A source token for duplication detection: hash of its text, its
+/// fuzzy-normalized hash (equal to `hash` when fuzzy detection is off or the
+/// token is not normalized), and its 1-based line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Token {
     pub(crate) hash: u64,
+    pub(crate) normalized_hash: u64,
     pub(crate) line: usize,
 }
 
@@ -131,7 +134,12 @@ pub(crate) fn analyze(
     );
     let mut metrics = FileMetrics::default();
     measure_functions(&ctx, syn, root, rules, cfg, &mut issues, &mut metrics);
-    let scan = scan_tokens(&ctx, syn, root, rules, &mut issues);
+    let normalization = cfg
+        .duplication
+        .fuzzy
+        .enabled
+        .then_some(cfg.duplication.fuzzy.normalization);
+    let scan = scan_tokens(&ctx, syn, root, rules, &mut issues, normalization);
     scan_lines(&ctx, rules, scan.code_lines.len(), &mut issues);
     scan_java_files(&ctx, lang, root, rules, &mut issues);
     scan_js_files(&ctx, lang, root, rules, &mut issues);
@@ -4460,6 +4468,7 @@ fn scan_tokens(
     root: Node,
     rules: &RuleSet,
     issues: &mut Vec<Issue>,
+    normalization: Option<Normalization>,
 ) -> TokenScan {
     let rows = ctx.lines.count().max(root.end_position().row + 1);
     let mut code = vec![false; rows];
@@ -4522,10 +4531,7 @@ fn scan_tokens(
         }
         if node.child_count() == 0 && node.start_byte() < node.end_byte() {
             mark(&mut code, node);
-            tokens.push(Token {
-                hash: fnv1a(ctx.text(node).as_bytes()),
-                line: node.start_position().row + 1,
-            });
+            push_token(&mut tokens, ctx, node, syn, normalization);
         }
         true
     });
@@ -4902,6 +4908,64 @@ fn name_node(node: Node) -> Option<Node> {
         d = inner;
     }
     Some(d)
+}
+
+/// Adds a leaf node's exact and (when fuzzy is enabled) normalized token.
+fn push_token(
+    tokens: &mut Vec<Token>,
+    ctx: &Ctx,
+    node: Node,
+    syn: &Syntax,
+    normalization: Option<Normalization>,
+) {
+    let text = ctx.text(node);
+    let hash = fnv1a(text.as_bytes());
+    let normalized_hash = match normalization {
+        Some(mode) => normalized_token_hash(node.kind(), text, hash, syn, mode),
+        None => hash,
+    };
+    tokens.push(Token {
+        hash,
+        normalized_hash,
+        line: node.start_position().row + 1,
+    });
+}
+
+/// The fuzzy hash of a leaf token: the hash of its category placeholder
+/// when the normalization mode covers that kind, else its exact hash.
+fn normalized_token_hash(
+    kind: &str,
+    text: &str,
+    exact: u64,
+    syn: &Syntax,
+    mode: Normalization,
+) -> u64 {
+    if mode == Normalization::None {
+        return exact;
+    }
+    let Some(&(_, class)) = syn.token_kinds.iter().find(|(k, _)| *k == kind) else {
+        return exact;
+    };
+    // JavaScript/TypeScript share the `number` kind between numeric literals
+    // and the `number` type keyword; only the former is a literal.
+    if kind == "number" && !text.bytes().any(|b| b.is_ascii_digit()) {
+        return exact;
+    }
+    let applies = match class {
+        TokenClass::Identifier => matches!(
+            mode,
+            Normalization::Identifiers | Normalization::IdentifiersAndLiterals
+        ),
+        _ => matches!(
+            mode,
+            Normalization::Literals | Normalization::IdentifiersAndLiterals
+        ),
+    };
+    if applies {
+        fnv1a(class.placeholder().as_bytes())
+    } else {
+        exact
+    }
 }
 
 /// FNV-1a. Unlike `DefaultHasher`, whose algorithm may change between Rust
@@ -5415,6 +5479,127 @@ pub(crate) mod tests {
 
     pub(crate) fn far_deadline() -> Instant {
         Instant::now() + std::time::Duration::from_secs(60)
+    }
+
+    fn run_with(lang: Lang, src: &str, cfg: &Config) -> FileAnalysis {
+        let rules = RuleSet::new(&cfg.rules).unwrap();
+        analyze("t", lang, src, None, &rules, cfg, far_deadline()).unwrap()
+    }
+
+    fn fuzzy_config(mode: crate::config::Normalization) -> Config {
+        let mut cfg = Config::default();
+        cfg.duplication.fuzzy.enabled = true;
+        cfg.duplication.fuzzy.normalization = mode;
+        cfg
+    }
+
+    #[test]
+    fn normalizes_identifiers_and_literals_in_every_language() {
+        let pairs = [
+            (
+                Lang::JavaScript,
+                "function f(a) { const s = \"one\"; return a + 1; }",
+                "function g(b) { const t = \"two\"; return b + 2; }",
+            ),
+            (
+                Lang::TypeScript,
+                "const f = (a: number) => a + 1;",
+                "const g = (b: number) => b + 2;",
+            ),
+            (
+                Lang::Tsx,
+                "const f = (a: number) => a + 1;",
+                "const g = (b: number) => b + 2;",
+            ),
+            (
+                Lang::Python,
+                "def f(a):\n    s = \"one\"\n    return a + 1\n",
+                "def g(b):\n    t = \"two\"\n    return b + 2\n",
+            ),
+            (
+                Lang::Java,
+                "class A { int f(int a) { String s = \"one\"; return a + 1; } }",
+                "class B { int g(int b) { String t = \"two\"; return b + 2; } }",
+            ),
+            (
+                Lang::C,
+                "int f(int a) { char *s = \"one\"; return a + 1; }",
+                "int g(int b) { char *t = \"two\"; return b + 2; }",
+            ),
+            (
+                Lang::Cpp,
+                "int f(int a) { const char *s = \"one\"; return a + 1; }",
+                "int g(int b) { const char *t = \"two\"; return b + 2; }",
+            ),
+            (
+                Lang::CSharp,
+                "class A { int F(int a) { string s = \"one\"; return a + 1; } }",
+                "class B { int G(int b) { string t = \"two\"; return b + 2; } }",
+            ),
+            (
+                Lang::Rust,
+                "fn f(a: i32) -> i32 { let s = \"one\"; a + 1 }",
+                "fn g(b: i32) -> i32 { let t = \"two\"; b + 2 }",
+            ),
+            (
+                Lang::Go,
+                "package p\nfunc f(a int) int { s := \"one\"; return a + 1 }\n",
+                "package q\nfunc g(b int) int { t := \"two\"; return b + 2 }\n",
+            ),
+            (
+                Lang::Php,
+                "<?php function f($a) { $s = \"one\"; return $a + 1; }",
+                "<?php function g($b) { $t = \"two\"; return $b + 2; }",
+            ),
+            (
+                Lang::Ruby,
+                "def f(a)\n  s = \"one\"\n  a + 1\nend\n",
+                "def g(b)\n  t = \"two\"\n  b + 2\nend\n",
+            ),
+        ];
+        let cfg = fuzzy_config(crate::config::Normalization::IdentifiersAndLiterals);
+        for (lang, left, right) in pairs {
+            let a = run_with(lang, left, &cfg);
+            let b = run_with(lang, right, &cfg);
+            let norms = |f: &FileAnalysis| -> Vec<u64> {
+                f.tokens.iter().map(|t| t.normalized_hash).collect()
+            };
+            let exacts =
+                |f: &FileAnalysis| -> Vec<u64> { f.tokens.iter().map(|t| t.hash).collect() };
+            assert_eq!(norms(&a), norms(&b), "{lang:?}");
+            assert_ne!(exacts(&a), exacts(&b), "{lang:?}");
+        }
+    }
+
+    #[test]
+    fn normalization_modes_select_identifiers_and_literals() {
+        let base = "function f(a) { const s = \"one\"; return a + 1; }";
+        let renamed = "function g(b) { const t = \"two\"; return b + 2; }";
+        let same_literals = "function g(b) { const t = \"one\"; return b + 1; }";
+        let same_names = "function f(a) { const s = \"two\"; return a + 2; }";
+        let hashes = |mode, src| -> Vec<u64> {
+            run_with(Lang::JavaScript, src, &fuzzy_config(mode))
+                .tokens
+                .iter()
+                .map(|t| t.normalized_hash)
+                .collect()
+        };
+        use crate::config::Normalization::*;
+        assert_eq!(
+            hashes(Identifiers, base),
+            hashes(Identifiers, same_literals)
+        );
+        assert_ne!(hashes(Identifiers, base), hashes(Identifiers, renamed));
+        assert_eq!(hashes(Literals, base), hashes(Literals, same_names));
+        assert_ne!(hashes(Literals, base), hashes(Literals, renamed));
+        let none = run_with(Lang::JavaScript, base, &fuzzy_config(None));
+        assert!(none.tokens.iter().all(|t| t.hash == t.normalized_hash));
+        let literals = hashes(IdentifiersAndLiterals, "const x = \"s\";");
+        let numbers = hashes(IdentifiersAndLiterals, "const x = 1;");
+        assert_ne!(
+            literals, numbers,
+            "string and number categories stay distinct"
+        );
     }
 
     /// The lines of a PHP file that `rule` flags, counted from the line

@@ -4,7 +4,7 @@ import { MemoryRouter } from 'react-router'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiProvider } from '@/api/ApiProvider'
 import { createMockApi, MOCK_MANIFEST_STATE, MOCK_PASSWORD } from '@/api/mock'
-import type { SondaApi } from '@/api/types'
+import type { SondaApi, SourceRange } from '@/api/types'
 import { AppRoutes } from '@/App'
 import { SessionGate } from '@/components/shell/SessionGate'
 import { PipMeter } from '@/components/sonda/meters'
@@ -727,6 +727,166 @@ describe('Analyses', () => {
   })
 })
 
+describe('Fuzzy near-duplicates', () => {
+  it('shows advisory locations, similarity and a measure tile only when present', async () => {
+    const user = userEvent.setup()
+    const { unmount } = renderAt('/analyses/913')
+    const card = await screen.findByRole('region', { name: /Fuzzy near-duplicates/ })
+    expect(within(card).getByRole('heading', { level: 2 })).toHaveTextContent(/Fuzzy near-duplicates\s*3/)
+    expect(card).toHaveTextContent('88.9% similar · advisory')
+    expect(card).toHaveTextContent('92.5% similar · advisory')
+    expect(card).toHaveTextContent('80.0% similar · advisory')
+    expect(card).toHaveTextContent(/separate from exact duplication.*fuzzy duplication condition/)
+    expect(card).toHaveTextContent(/normalized tokens.*100%.*configured normalization.*not necessarily byte-for-byte identical/)
+    // Copies with the same original span are grouped, original once; the
+    // single-copy group says "1 copy" and a differing group doesn't imply one score.
+    expect(within(card).getAllByText('Original')).toHaveLength(2)
+    expect(within(card).getAllByText('Copy')).toHaveLength(3)
+    expect(within(card).getByText('2 copies · differing similarity')).toBeInTheDocument()
+    expect(within(card).getByText('1 copy · 80.0% similar')).toBeInTheDocument()
+    expect(within(card).getAllByText('src/main/java/com/acme/billing/InvoiceCalculator.java')).toHaveLength(1)
+    expect(within(card).getByText('src/main/java/com/acme/billing/InvoiceCalculator.java')).toHaveClass('select-all')
+    expect(within(card).getByText('lines 42–58')).toBeInTheDocument()
+    expect(within(card).getByText('src/main/java/com/acme/billing/InvoiceBuilder.java')).toBeInTheDocument()
+    expect(within(card).getByText('lines 77–93')).toBeInTheDocument()
+    expect(within(card).getByText('src/main/java/com/acme/billing/InvoiceValidator.java')).toBeInTheDocument()
+    expect(within(card).getByText('lines 11–25')).toBeInTheDocument()
+    expect(within(card).getByText('src/main/java/com/acme/billing/TaxRules.java')).toBeInTheDocument()
+    expect(within(card).getByText('lines 12–24')).toBeInTheDocument()
+    expect(within(card).getByText('src/main/java/com/acme/billing/LedgerTaxRules.java')).toBeInTheDocument()
+    expect(within(card).getByText('lines 30–42')).toBeInTheDocument()
+    expect(within(card).getByText('88.9% similar · advisory')).toBeInTheDocument()
+    expect(within(card).getByText('92.5% similar · advisory')).toBeInTheDocument()
+    expect(within(card).getByText('80.0% similar · advisory')).toBeInTheDocument()
+    const showButtons = within(card).getAllByRole('button', { name: 'Show code' })
+    expect(showButtons).toHaveLength(3)
+    // Report first-occurrence order groups the later InvoiceValidator entry
+    // beside InvoiceBuilder, before the TaxRules group.
+    expect(showButtons[0].closest('li')).toHaveTextContent('InvoiceBuilder.java')
+    expect(showButtons[1].closest('li')).toHaveTextContent('InvoiceValidator.java')
+    expect(showButtons[2].closest('li')).toHaveTextContent('LedgerTaxRules.java')
+
+    const [measures] = screen.getAllByRole('region', { name: 'Measures' })
+    const fuzzyTile = within(measures).getByText('Fuzzy duplication').parentElement!
+    expect(fuzzyTile).toHaveTextContent('2.3%')
+    expect(fuzzyTile).toHaveTextContent('96 lines')
+    await user.click(within(measures).getByRole('button', { name: 'New code' }))
+    expect(within(measures).getByText('Fuzzy duplication').parentElement!).toHaveTextContent('1.4%')
+    expect(within(measures).getByText('Fuzzy duplication').parentElement!).toHaveTextContent('12 lines')
+    unmount()
+
+    // An old/disabled scan has no fuzzy card and no fake fuzzy tile.
+    renderAt('/analyses/911')
+    expect(await screen.findByText('Analysis · payments-platform')).toBeInTheDocument()
+    expect(screen.queryByRole('region', { name: /Fuzzy near-duplicates/ })).not.toBeInTheDocument()
+    const [oldMeasures] = screen.getAllByRole('region', { name: 'Measures' })
+    expect(within(oldMeasures).queryByText('Fuzzy duplication')).not.toBeInTheDocument()
+  })
+
+  it('opens a drawer with both sides’ highlighted source and closes it', async () => {
+    const user = userEvent.setup()
+    renderAt('/analyses/913')
+    const card = await screen.findByRole('region', { name: /Fuzzy near-duplicates/ })
+    await user.click(within(card).getAllByRole('button', { name: 'Show code' })[0])
+    const dialog = await screen.findByRole('dialog', { name: 'Fuzzy near-duplicate' })
+    const original = within(dialog).getByRole('region', { name: 'Original source' })
+    const copy = within(dialog).getByRole('region', { name: 'Copy source' })
+    expect(original).toHaveTextContent('src/main/java/com/acme/billing/InvoiceCalculator.java')
+    expect(original).toHaveTextContent('lines 42–58')
+    expect(copy).toHaveTextContent('src/main/java/com/acme/billing/InvoiceBuilder.java')
+    expect(copy).toHaveTextContent('lines 77–93')
+    const originalCode = await within(original).findByRole('region', { name: 'Original source code' })
+    const copyCode = await within(copy).findByRole('region', { name: 'Copy source code' })
+    expect(original).toHaveTextContent('Java')
+    expect(copy).toHaveTextContent('Java')
+    expect(originalCode).toHaveTextContent('// synthetic source line 42')
+    expect(copyCode).toHaveTextContent('// synthetic source line 77')
+    // The whole displayed spans are highlighted, without faking a severity.
+    // Rows live in a scroll-width wrapper so highlights cover the full pane
+    // when scrolled horizontally.
+    expect(originalCode.firstElementChild).toHaveClass('w-max', 'min-w-full')
+    expect(originalCode.firstElementChild?.querySelectorAll('[data-highlighted]')).toHaveLength(17)
+    expect(copyCode.querySelectorAll('[data-highlighted]')).toHaveLength(17)
+    await user.click(within(dialog).getByRole('button', { name: 'Close' }))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
+  it('opens Show code for a second copy in a group and for a single-copy group', async () => {
+    const user = userEvent.setup()
+    renderAt('/analyses/913')
+    const card = await screen.findByRole('region', { name: /Fuzzy near-duplicates/ })
+    await user.click(within(card).getAllByRole('button', { name: 'Show code' })[1])
+    let dialog = await screen.findByRole('dialog', { name: 'Fuzzy near-duplicate' })
+    let original = within(dialog).getByRole('region', { name: 'Original source' })
+    let copy = within(dialog).getByRole('region', { name: 'Copy source' })
+    expect(original).toHaveTextContent('InvoiceCalculator.java')
+    expect(original).toHaveTextContent('lines 42–58')
+    expect(copy).toHaveTextContent('InvoiceValidator.java')
+    expect(copy).toHaveTextContent('lines 11–25')
+    await user.click(within(dialog).getByRole('button', { name: 'Close' }))
+
+    await user.click(within(card).getAllByRole('button', { name: 'Show code' })[2])
+    dialog = await screen.findByRole('dialog', { name: 'Fuzzy near-duplicate' })
+    original = within(dialog).getByRole('region', { name: 'Original source' })
+    copy = within(dialog).getByRole('region', { name: 'Copy source' })
+    expect(original).toHaveTextContent('TaxRules.java')
+    expect(original).toHaveTextContent('lines 12–24')
+    expect(copy).toHaveTextContent('LedgerTaxRules.java')
+    expect(copy).toHaveTextContent('lines 30–42')
+    await user.click(within(dialog).getByRole('button', { name: 'Close' }))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
+  it('shows loading, retry after an error, and source-unavailable states', async () => {
+    const user = userEvent.setup()
+    const api = createMockApi(0)
+    const real = api.analysisSource
+    let calls = 0
+    let rejectFirst: (error: Error) => void = () => {}
+    const first = new Promise<SourceRange>((_, reject) => {
+      rejectFirst = reject
+    })
+    const analysisSource: SondaApi['analysisSource'] = async (id, range) => {
+      if (range.path.endsWith('InvoiceCalculator.java')) {
+        if (calls++ === 0) return first
+        return real(id, range)
+      }
+      throw new Error('not found')
+    }
+    renderAt('/analyses/913', { ...api, analysisSource })
+    const card = await screen.findByRole('region', { name: /Fuzzy near-duplicates/ })
+    await user.click(within(card).getAllByRole('button', { name: 'Show code' })[0])
+    const dialog = await screen.findByRole('dialog', { name: 'Fuzzy near-duplicate' })
+    const original = within(dialog).getByRole('region', { name: 'Original source' })
+    const copy = within(dialog).getByRole('region', { name: 'Copy source' })
+    expect(within(original).getByText('Loading original source…')).toBeInTheDocument()
+    expect(await within(copy).findByText(/Source unavailable/)).toBeInTheDocument()
+
+    rejectFirst(new Error('network down'))
+    expect(await within(original).findByRole('alert')).toHaveTextContent('network down')
+    await user.click(within(original).getByRole('button', { name: 'Retry' }))
+    expect(await within(original).findByRole('region', { name: 'Original source code' })).toHaveTextContent('// synthetic source line 42')
+  })
+
+  it('shows the project measure tile with fromScan new-code wording, only when present', async () => {
+    const user = userEvent.setup()
+    const { unmount } = renderAt('/projects/billing-service')
+    const [measures] = await screen.findAllByRole('region', { name: 'Measures' })
+    const fuzzyTile = within(measures).getByText('Fuzzy duplication').parentElement!
+    expect(fuzzyTile).toHaveTextContent('2.3%')
+    expect(fuzzyTile).toHaveTextContent('96 fuzzy lines')
+    await user.click(within(measures).getByRole('button', { name: 'New code' }))
+    expect(within(measures).getByText('Fuzzy duplication').parentElement!).toHaveTextContent('1.4%')
+    expect(within(measures).getByText('Fuzzy duplication').parentElement!).toHaveTextContent('fuzzy near-duplicates in lines the scan changed')
+    unmount()
+
+    renderAt('/projects/payments-platform')
+    await screen.findByRole('heading', { level: 1, name: 'payments-platform' })
+    const [other] = screen.getAllByRole('region', { name: 'Measures' })
+    expect(within(other).queryByText('Fuzzy duplication')).not.toBeInTheDocument()
+  })
+})
+
 describe('Components', () => {
   it('lists components across projects, filtered by project, owner and search', async () => {
     const user = userEvent.setup()
@@ -844,6 +1004,27 @@ describe('Quality gates', () => {
     const evaluations = screen.getByRole('list', { name: 'Evaluations, newest first' })
     expect(within(evaluations).getAllByRole('link')).toHaveLength(40)
     expect(screen.getByText('New vulnerabilities > 0', { selector: 'span' })).toBeInTheDocument()
+  })
+
+  it('offers fuzzy metrics in gate conditions and labels them with percent', async () => {
+    const user = userEvent.setup()
+    renderAt('/gates', createMockApi(0))
+    await user.click(await screen.findByRole('button', { name: 'New gate' }))
+    const editor = screen.getByRole('dialog', { name: 'New gate' })
+    await user.selectOptions(within(editor).getByRole('combobox', { name: 'Start from' }), '')
+    await user.type(within(editor).getByRole('textbox', { name: 'Gate name' }), 'Fuzzy gate')
+    const metric = within(editor).getByRole('combobox', { name: 'Metric 1' })
+    expect(within(metric).getByRole('option', { name: 'Fuzzy duplicated lines' })).toBeInTheDocument()
+    expect(within(metric).getByRole('option', { name: 'Fuzzy duplication' })).toBeInTheDocument()
+    expect(within(metric).getByRole('option', { name: 'Fuzzy duplicated lines on new code' })).toBeInTheDocument()
+    expect(within(metric).getByRole('option', { name: 'Fuzzy duplication on new code' })).toBeInTheDocument()
+    await user.selectOptions(metric, 'new_fuzzy_duplicated_lines_density')
+    await user.clear(within(editor).getByRole('spinbutton', { name: 'Threshold 1' }))
+    await user.type(within(editor).getByRole('spinbutton', { name: 'Threshold 1' }), '5')
+    expect(within(editor).getByText('%')).toBeInTheDocument()
+    await user.click(within(editor).getByRole('button', { name: 'Create' }))
+    const card = await screen.findByRole('region', { name: 'Fuzzy gate' })
+    expect(card).toHaveTextContent('Fuzzy duplication on new code > 5%')
   })
 
   it('lets admins create a server gate, choose it for a project, edit it, and refuses deleting it while used', async () => {

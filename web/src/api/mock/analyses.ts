@@ -104,5 +104,57 @@ export function analysisDetail(id: number): AnalysisDetail | null {
     },
     previous: previous && { id: previous.id, sha: previous.sha },
     next: next && { id: next.id, sha: next.sha },
+    // Only one analysis enabled fuzzy duplication; older/disabled scans omit it.
+    ...(row.id === 913
+      ? {
+          fuzzyDuplications: [
+            {
+              level: 'warning' as const,
+              original: {
+                path: 'src/main/java/com/acme/billing/InvoiceCalculator.java',
+                startLine: 42,
+                endLine: 58,
+              },
+              copy: {
+                path: 'src/main/java/com/acme/billing/InvoiceBuilder.java',
+                startLine: 77,
+                endLine: 93,
+              },
+              similarityBps: 8888,
+              similarityPercent: 88.88,
+            },
+            {
+              level: 'warning' as const,
+              original: {
+                path: 'src/main/java/com/acme/billing/TaxRules.java',
+                startLine: 12,
+                endLine: 24,
+              },
+              copy: {
+                path: 'src/main/java/com/acme/billing/LedgerTaxRules.java',
+                startLine: 30,
+                endLine: 42,
+              },
+              similarityBps: 8000,
+              similarityPercent: 80.0,
+            },
+            {
+              level: 'warning' as const,
+              original: {
+                path: 'src/main/java/com/acme/billing/InvoiceCalculator.java',
+                startLine: 42,
+                endLine: 58,
+              },
+              copy: {
+                path: 'src/main/java/com/acme/billing/InvoiceValidator.java',
+                startLine: 11,
+                endLine: 25,
+              },
+              similarityBps: 9250,
+              similarityPercent: 92.5,
+            },
+          ],
+        }
+      : {}),
   }
 }

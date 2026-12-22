@@ -10,7 +10,7 @@
 //! without it, and with a cache from another scan.
 //!
 //! An entry is two files, `KEY.json` (everything but the tokens) and
-//! `KEY.tok` (the tokens, 12 bytes each: they are most of the size, and JSON
+//! `KEY.tok` (the tokens, 20 bytes each: they are most of the size, and JSON
 //! would make them several times bigger). One that can't be read, or that
 //! doesn't have the shape this version writes, is a miss: the file is
 //! analyzed and the entry written again. After a scan the entries it didn't
@@ -30,9 +30,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// Changes when what an entry holds does, so an older one is never read.
-const FORMAT: u32 = 1;
-/// Bytes of one token in `KEY.tok`: its hash, then its line, little-endian.
-const TOKEN_BYTES: usize = 12;
+const FORMAT: u32 = 2;
+/// Bytes of one token in `KEY.tok`: its exact and normalized hashes, then
+/// its line, little-endian (ADR-0042).
+const TOKEN_BYTES: usize = 20;
 
 pub(crate) struct Cache {
     dir: PathBuf,
@@ -166,7 +167,8 @@ impl Cache {
             .iter()
             .map(|c| Token {
                 hash: u64::from_le_bytes(c[..8].try_into().expect("8 bytes")),
-                line: u32::from_le_bytes(c[8..].try_into().expect("4 bytes")) as usize,
+                normalized_hash: u64::from_le_bytes(c[8..16].try_into().expect("8 bytes")),
+                line: u32::from_le_bytes(c[16..].try_into().expect("4 bytes")) as usize,
             })
             .collect();
         self.note(key);
@@ -205,6 +207,7 @@ impl Cache {
         let mut tokens = Vec::with_capacity(f.tokens.len() * TOKEN_BYTES);
         for t in &f.tokens {
             tokens.extend_from_slice(&t.hash.to_le_bytes());
+            tokens.extend_from_slice(&t.normalized_hash.to_le_bytes());
             tokens.extend_from_slice(&(t.line as u32).to_le_bytes());
         }
         // The tokens first: an entry exists once its `.json` does.
@@ -377,6 +380,33 @@ mod tests {
             found(&report_of(dir.path(), None, &cfg), "c/command-injection"),
             1
         );
+    }
+
+    #[test]
+    fn fuzzy_report_is_the_same_cold_or_warm_and_config_changes_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = "def compute(items):\n    total = 0\n    for value in items:\n        total += value * 2\n    return total\n";
+        let right = "def calculate(values):\n    count = 0\n    for item in values:\n        count += item * 3\n    return count\n";
+        std::fs::write(dir.path().join("a.py"), left).unwrap();
+        std::fs::write(dir.path().join("b.py"), right).unwrap();
+        let mut off = Config::default();
+        off.duplication.min_tokens = 10;
+        off.duplication.min_lines = 3;
+        assert_eq!(
+            report_of(dir.path(), None, &off),
+            report_of(dir.path(), Some(".sonda/cache"), &off)
+        );
+        let mut on = off.clone();
+        on.duplication.fuzzy.enabled = true;
+        let plain = report_of(dir.path(), None, &on);
+        let json: serde_json::Value = serde_json::from_str(&plain).unwrap();
+        assert!(!json["fuzzy_duplications"].as_array().unwrap().is_empty());
+        // A cache written under the disabled config is not reused when the
+        // fuzzy config changes.
+        assert_eq!(report_of(dir.path(), Some(".sonda/cache"), &on), plain);
+        std::fs::remove_dir_all(dir.path().join(".sonda/cache")).unwrap();
+        assert_eq!(report_of(dir.path(), Some(".sonda/cache"), &on), plain);
+        assert_eq!(report_of(dir.path(), Some(".sonda/cache"), &on), plain);
     }
 
     #[test]

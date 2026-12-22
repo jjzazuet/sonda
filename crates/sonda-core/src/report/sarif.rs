@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 pub fn render(r: &Report) -> String {
-    let rules: Vec<Value> = RULES
+    let mut rules: Vec<Value> = RULES
         .iter()
         .map(|rule| {
             let standards = rule.standards();
@@ -51,8 +51,17 @@ pub fn render(r: &Report) -> String {
             rule_json
         })
         .collect();
+    if !r.fuzzy_duplications.is_empty() {
+        rules.push(json!({
+            "id": "duplication/fuzzy",
+            "name": "Fuzzy duplicate",
+            "shortDescription": { "text": "Fuzzy near-duplicate code block" },
+            "fullDescription": { "text": "A block of code closely matches another block after normalizing identifiers and literals." },
+            "defaultConfiguration": { "level": "warning" },
+        }));
+    }
 
-    let results: Vec<Value> = r
+    let mut results: Vec<Value> = r
         .issues
         .iter()
         .map(|i| {
@@ -113,6 +122,9 @@ pub fn render(r: &Report) -> String {
             result
         })
         .collect();
+    for duplication in &r.fuzzy_duplications {
+        results.push(fuzzy_result(duplication, RULES.len()));
+    }
 
     let doc = json!({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
@@ -125,6 +137,37 @@ pub fn render(r: &Report) -> String {
     });
     // Cannot fail: `doc` is already a `serde_json::Value`.
     serde_json::to_string_pretty(&doc).expect("sarif serializes") + "\n"
+}
+
+fn fuzzy_result(d: &super::FuzzyDuplicationReport<'_>, rule_index: usize) -> Value {
+    let message = format!(
+        "Fuzzy duplicate of {}:{}-{} (similarity {:.2}%)",
+        d.original.path, d.original.start_line, d.original.end_line, d.similarity_percent
+    );
+    json!({
+        "ruleId": "duplication/fuzzy",
+        "ruleIndex": rule_index,
+        "level": "warning",
+        "message": { "text": message },
+        "locations": [{
+            "physicalLocation": {
+                "artifactLocation": { "uri": d.copy.path, "uriBaseId": "%SRCROOT%" },
+                "region": { "startLine": d.copy.start_line, "endLine": d.copy.end_line },
+            }
+        }],
+        "relatedLocations": [{
+            "id": 1,
+            "physicalLocation": {
+                "artifactLocation": { "uri": d.original.path, "uriBaseId": "%SRCROOT%" },
+                "region": { "startLine": d.original.start_line, "endLine": d.original.end_line },
+            },
+            "message": { "text": "Original block" },
+        }],
+        "properties": {
+            "similarity_bps": d.similarity_bps,
+            "similarity_percent": d.similarity_percent,
+        },
+    })
 }
 
 /// Indexes into the run's `taxonomies`: CWE, then each OWASP Top 10

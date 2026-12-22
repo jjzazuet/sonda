@@ -135,9 +135,10 @@ pub async fn ingest(pool: &PgPool, a: Analysis) -> Result<Summary, IngestError> 
              new_code_reference, measures, gate, scan_gate, gate_passed, warnings, codeowners,
              project_version, commit_message, scan_duration_ms, dependencies_recorded,
              token_id, rule_settings, rule_profile, pull_request, pull_request_base,
-             pull_request_head, pull_request_head_sha, pull_request_repository)
+             pull_request_head, pull_request_head_sha, pull_request_repository,
+             fuzzy_duplications)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
-                 $18, $19, $20, $21, $22)
+                 $18, $19, $20, $21, $22, $23)
          RETURNING id",
     )
     .bind(project_id)
@@ -162,6 +163,7 @@ pub async fn ingest(pool: &PgPool, a: Analysis) -> Result<Summary, IngestError> 
     .bind(pr.map(|p| &p.head))
     .bind(pr.and_then(|p| p.head_sha.as_ref()))
     .bind(pr.and_then(|p| p.repository.as_ref()))
+    .bind(&a.fuzzy_duplications)
     .fetch_one(&mut *tx)
     .await?;
 

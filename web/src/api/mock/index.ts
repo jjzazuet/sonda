@@ -7,6 +7,7 @@ import { componentDetail, listComponents } from './components'
 import { conditionLabel, GATES, METRICS } from './gates'
 import { SECURITY } from './security'
 import { coverageList, fileCoverage } from './coverage'
+import { sourceRange } from './source'
 import { dependencyList, reviewDependency } from './dependencies'
 import { BRANCHES, clearNewCodePeriod, type MockProjectSettings, PROJECT_LIST, projectDetail, setNewCodePeriod } from './projects'
 import { queryIssues } from './query'
@@ -356,7 +357,7 @@ function overviewApi(m: MockState): Pick<SondaApi, 'overview' | 'drill' | 'gates
 }
 
 /** Projects and what's analyzed in them. */
-function projectApi(m: MockState): Pick<SondaApi, 'components' | 'component' | 'dependencies' | 'coverage' | 'fileCoverage' | 'setNewCodePeriod' | 'projectSettings' | 'updateProjectSettings' | 'deleteProject' | 'deletedProjects' | 'allowDeletedProject' | 'reviewDependency' | 'analyses' | 'analysis' | 'projects' | 'createProject' | 'project'> {
+function projectApi(m: MockState): Pick<SondaApi, 'components' | 'component' | 'dependencies' | 'coverage' | 'fileCoverage' | 'setNewCodePeriod' | 'projectSettings' | 'updateProjectSettings' | 'deleteProject' | 'deletedProjects' | 'allowDeletedProject' | 'reviewDependency' | 'analyses' | 'analysis' | 'analysisSource' | 'projects' | 'createProject' | 'project'> {
   const { tokens, projectKeys, waitingKeys, deleted, refuseDeleted, settings, serverGates, gateRef, settingsOf, shown, settingsView, session, requireAdmin, wait, guard } = m
   return {
   components: async (project) => {
@@ -468,6 +469,11 @@ function projectApi(m: MockState): Pick<SondaApi, 'components' | 'component' | '
     const detail = analysisDetail(id)
     if (!detail) throw new Error('not found')
     return wait(detail)
+  },
+  analysisSource: async (id, range) => {
+    guard()
+    if (!analysisDetail(id)) throw new Error('not found')
+    return wait(sourceRange(range))
   },
   projects: async () => {
     guard()

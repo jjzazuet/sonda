@@ -36,6 +36,13 @@ files are skipped: 979 of VS Code's.
     warning. Neither scan above has one;
   - each git command, for new code, gets `scan.git_timeout_secs` (120 s).
     Raise it for very large histories.
+- **Fuzzy near-duplicates** are off by default. When enabled
+  ([ADR-0042](adr/0042-fuzzy-duplication.md)), rare-first anchor groups,
+  leader pairing for common groups and deterministic 64-occurrence sampling
+  keep candidate generation bounded on ordinary and hostile input; candidate
+  pairs, block size and alignment cells remain capped with deterministic
+  warnings on the truncation caps themselves. Timing tests cover both
+  ordinary large inputs and repetitive ones.
 
 ## Scanning faster
 

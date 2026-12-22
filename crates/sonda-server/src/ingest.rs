@@ -34,6 +34,8 @@ const MAX_TEXT: usize = 4_000;
 const MAX_DEPENDENCIES: usize = 200_000;
 /// Far more than there are rules.
 const MAX_RULE_SETTINGS: usize = 10_000;
+/// Matches the shape check on `analyses.fuzzy_duplications` (ADR-0043).
+const MAX_FUZZY_DUPLICATIONS: usize = 10_000;
 
 // The envelope is sonda's own and fixed: unknown fields are mistakes.
 #[derive(Deserialize)]
@@ -98,6 +100,27 @@ struct Report {
     /// then every missing issue is fixed, as before.
     #[serde(default)]
     active_rules: Option<Vec<String>>,
+    /// Opt-in fuzzy near-duplicate warnings (ADR-0042, ADR-0043); absent
+    /// when disabled, or from an older CLI. Kept as raw JSON so malformed
+    /// entries are a 422, not a decode failure.
+    #[serde(default)]
+    fuzzy_duplications: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct FuzzyDuplicationIn {
+    level: String,
+    original: FuzzyLocationIn,
+    copy: FuzzyLocationIn,
+    similarity_bps: i64,
+    similarity_percent: f64,
+}
+
+#[derive(Deserialize)]
+struct FuzzyLocationIn {
+    path: String,
+    start_line: i64,
+    end_line: i64,
 }
 
 #[derive(Deserialize)]
@@ -203,6 +226,9 @@ pub struct Analysis {
     pub rule_profile: Option<Value>,
     /// The rules the scan ran; `None` from an older CLI.
     pub active_rules: Option<Vec<String>>,
+    /// Normalized fuzzy near-duplicate warnings; `None` when the report
+    /// omitted the field, distinct from a present empty array (ADR-0043).
+    pub fuzzy_duplications: Option<Value>,
 }
 
 pub struct StoredDependency {
@@ -473,9 +499,11 @@ fn validate(upload: Upload) -> Result<Analysis, ApiError> {
     check_commit_message(commit_message.as_deref())?;
     let scan_duration_ms = scan_duration(scan_duration_ms)?;
     let gate_passed = check_report_header(&r)?;
-    let (files, by_path, unknown_languages) = validate_files(&r.files)?;
+    let (files, by_path, lines, unknown_languages) = validate_files(&r.files)?;
     let sources = validate_sources(sources, &by_path)?;
     let issues = validate_issues(r.issues, &by_path)?;
+    let fuzzy_duplications =
+        validate_fuzzy_duplications(r.fuzzy_duplications, &by_path, &lines).map_err(invalid)?;
     let warnings = with_language_warnings(r.warnings, &unknown_languages)?;
     let rule_settings = r
         .rule_settings
@@ -507,6 +535,7 @@ fn validate(upload: Upload) -> Result<Analysis, ApiError> {
         rule_settings,
         rule_profile,
         active_rules: r.active_rules,
+        fuzzy_duplications,
     })
 }
 
@@ -576,12 +605,14 @@ fn check_report_header(r: &Report) -> Result<bool, ApiError> {
 type CheckedFiles<'a> = (
     Vec<StoredFile>,
     HashMap<&'a str, [u8; 32]>,
+    HashMap<&'a str, u64>,
     BTreeMap<&'a str, usize>,
 );
 
 fn validate_files(report_files: &[File]) -> Result<CheckedFiles<'_>, ApiError> {
     let mut files = Vec::with_capacity(report_files.len());
     let mut by_path: HashMap<&str, [u8; 32]> = HashMap::with_capacity(report_files.len());
+    let mut lines: HashMap<&str, u64> = HashMap::with_capacity(report_files.len());
     let mut unknown_languages: BTreeMap<&str, usize> = BTreeMap::new();
     for f in report_files {
         check_relative_path(&f.path).map_err(|e| invalid(e.to_string()))?;
@@ -602,6 +633,12 @@ fn validate_files(report_files: &[File]) -> Result<CheckedFiles<'_>, ApiError> {
         if by_path.insert(&f.path, sha256).is_some() {
             return Err(invalid(format!("{} is listed twice", f.path)));
         }
+        let file_lines = f
+            .metrics
+            .get("lines")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| invalid(format!("{}: no reported line count", f.path)))?;
+        lines.insert(&f.path, file_lines);
         check_file_coverage(f).map_err(|e| invalid(format!("{}: {e}", f.path)))?;
         files.push(StoredFile {
             path: f.path.clone(),
@@ -610,7 +647,79 @@ fn validate_files(report_files: &[File]) -> Result<CheckedFiles<'_>, ApiError> {
             metrics: Value::Object(f.metrics.clone()),
         });
     }
-    Ok((files, by_path, unknown_languages))
+    Ok((files, by_path, lines, unknown_languages))
+}
+
+/// Validates fuzzy near-duplicate warnings and stores them normalized:
+/// `similarity_bps` is canonical and `similarity_percent` is derived from it,
+/// never trusted from the upload (ADR-0042, ADR-0043).
+fn validate_fuzzy_duplications(
+    raw: Option<Value>,
+    by_path: &HashMap<&str, [u8; 32]>,
+    lines: &HashMap<&str, u64>,
+) -> Result<Option<Value>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let entries = raw
+        .as_array()
+        .ok_or_else(|| "the report's fuzzy duplications must be an array".to_string())?;
+    if entries.len() > MAX_FUZZY_DUPLICATIONS {
+        return Err(format!(
+            "the report lists too many fuzzy duplications (at most {MAX_FUZZY_DUPLICATIONS})"
+        ));
+    }
+    let mut normalized = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let d: FuzzyDuplicationIn = serde_json::from_value(entry.clone())
+            .map_err(|_| "the report has a malformed fuzzy duplication".to_string())?;
+        if d.level != "warning" {
+            return Err("a fuzzy duplication's level must be \"warning\"".into());
+        }
+        let bps = u32::try_from(d.similarity_bps)
+            .ok()
+            .filter(|bps| *bps <= 10_000)
+            .ok_or_else(|| "a fuzzy duplication's similarity_bps must be 0-10000".to_string())?;
+        let expected = sonda_core::similarity_percent(bps);
+        if !d.similarity_percent.is_finite() || (d.similarity_percent - expected).abs() > 1e-9 {
+            return Err(
+                "a fuzzy duplication's similarity_percent must agree with similarity_bps".into(),
+            );
+        }
+        let location = |loc: &FuzzyLocationIn| -> Result<Value, String> {
+            check_relative_path(&loc.path).map_err(|e| e.to_string())?;
+            if !by_path.contains_key(loc.path.as_str()) {
+                return Err(format!(
+                    "fuzzy duplication in {}, which is not in the report",
+                    loc.path
+                ));
+            }
+            let file_lines = lines.get(loc.path.as_str()).copied().unwrap_or(0);
+            if loc.start_line < 1
+                || loc.end_line < loc.start_line
+                || i32::try_from(loc.end_line).is_err()
+                || u64::try_from(loc.end_line).map_or(true, |end| end > file_lines)
+            {
+                return Err(format!(
+                    "fuzzy duplication lines in {} are outside the file",
+                    loc.path
+                ));
+            }
+            Ok(serde_json::json!({
+                "path": loc.path,
+                "start_line": loc.start_line,
+                "end_line": loc.end_line,
+            }))
+        };
+        normalized.push(serde_json::json!({
+            "level": "warning",
+            "original": location(&d.original)?,
+            "copy": location(&d.copy)?,
+            "similarity_bps": bps,
+            "similarity_percent": expected,
+        }));
+    }
+    Ok(Some(Value::Array(normalized)))
 }
 
 /// A file's line, branch and function coverage, where the report has them.
@@ -990,6 +1099,96 @@ mod tests {
         ] {
             assert!(check_coverage(&bad).is_err(), "{bad}");
         }
+    }
+
+    fn fuzzy_fixture() -> (HashMap<&'static str, [u8; 32]>, HashMap<&'static str, u64>) {
+        (
+            HashMap::from([("a.js", [0u8; 32])]),
+            HashMap::from([("a.js", 10)]),
+        )
+    }
+
+    #[test]
+    fn fuzzy_duplications_are_validated_and_normalized() {
+        use serde_json::json;
+        let (by_path, lines) = fuzzy_fixture();
+        let good = json!([{
+            "level": "warning",
+            "original": { "path": "a.js", "start_line": 1, "end_line": 2 },
+            "copy": { "path": "a.js", "start_line": 8, "end_line": 10 },
+            "similarity_bps": 8888,
+            "similarity_percent": 88.88
+        }]);
+        // The stored percent is derived from bps, not trusted.
+        let wrong_percent = json!([{
+            "level": "warning",
+            "original": { "path": "a.js", "start_line": 1, "end_line": 2 },
+            "copy": { "path": "a.js", "start_line": 8, "end_line": 10 },
+            "similarity_bps": 8888,
+            "similarity_percent": 99.0
+        }]);
+        assert!(validate_fuzzy_duplications(Some(wrong_percent), &by_path, &lines).is_err());
+        let stored = validate_fuzzy_duplications(Some(good.clone()), &by_path, &lines)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored[0]["similarity_percent"], 88.88);
+        assert_eq!(stored[0]["similarity_bps"], 8888);
+        // Absent stays absent; an empty array is stored as one.
+        assert_eq!(
+            validate_fuzzy_duplications(None, &by_path, &lines).unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_fuzzy_duplications(Some(json!([])), &by_path, &lines).unwrap(),
+            Some(json!([]))
+        );
+
+        let valid = json!({
+            "level": "warning",
+            "original": { "path": "a.js", "start_line": 1, "end_line": 2 },
+            "copy": { "path": "a.js", "start_line": 8, "end_line": 10 },
+            "similarity_bps": 8000,
+            "similarity_percent": 80.0
+        });
+        // Wrong level, bps or percent are refused.
+        let mut cases = Vec::new();
+        for (field, value) in [
+            ("level", json!("info")),
+            ("similarity_bps", json!(10_001)),
+            ("similarity_bps", json!(-1)),
+            ("similarity_percent", json!(81.0)),
+            ("similarity_percent", json!("80.0")),
+        ] {
+            let mut entry = valid.clone();
+            entry[field] = value;
+            cases.push(json!([entry]));
+        }
+        // Unsafe, missing or out-of-range locations are refused.
+        for (field, value) in [
+            ("path", json!("../a.js")),
+            ("path", json!("other.js")),
+            ("start_line", json!(0)),
+            ("end_line", json!(2)),
+            ("end_line", json!(11)),
+            ("end_line", json!(5_000_000_000u64)),
+        ] {
+            let mut entry = valid.clone();
+            entry["original"]["start_line"] = json!(5);
+            entry["original"]["end_line"] = json!(6);
+            entry["original"][field] = value;
+            cases.push(json!([entry]));
+        }
+        for bad in cases {
+            assert!(
+                validate_fuzzy_duplications(Some(bad.clone()), &by_path, &lines).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(validate_fuzzy_duplications(Some(json!({})), &by_path, &lines).is_err());
+        let too_many = json!(vec![valid.clone(); MAX_FUZZY_DUPLICATIONS + 1]);
+        assert!(validate_fuzzy_duplications(Some(too_many), &by_path, &lines).is_err());
+        let exact_cap = json!(vec![valid; MAX_FUZZY_DUPLICATIONS]);
+        assert!(validate_fuzzy_duplications(Some(exact_cap), &by_path, &lines).is_ok());
     }
 
     #[test]

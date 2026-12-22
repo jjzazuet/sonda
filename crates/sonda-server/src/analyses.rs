@@ -112,6 +112,68 @@ pub struct AnalysisDetail {
     /// `disabled`, `enabled` and `severity`. Null when the CLI didn't send
     /// them: unknown, not "none".
     pub rule_settings: Option<serde_json::Value>,
+    /// Opt-in fuzzy near-duplicate warnings (ADR-0042, ADR-0043). Empty for
+    /// old analyses and scans without fuzzy detection.
+    pub fuzzy_duplications: Vec<FuzzyDuplication>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FuzzyDuplication {
+    pub level: String,
+    pub original: FuzzyLocation,
+    pub copy: FuzzyLocation,
+    pub similarity_bps: u32,
+    /// Derived from `similarity_bps`, the canonical score.
+    pub similarity_percent: f64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FuzzyLocation {
+    pub path: String,
+    pub start_line: i32,
+    pub end_line: i32,
+}
+
+#[derive(Deserialize)]
+struct StoredFuzzyDuplication {
+    level: String,
+    original: StoredFuzzyLocation,
+    copy: StoredFuzzyLocation,
+    similarity_bps: u32,
+}
+
+#[derive(Deserialize)]
+struct StoredFuzzyLocation {
+    path: String,
+    start_line: i32,
+    end_line: i32,
+}
+
+fn fuzzy_duplications(value: Option<Value>) -> Vec<FuzzyDuplication> {
+    let stored: Vec<StoredFuzzyDuplication> = match value {
+        Some(value) => serde_json::from_value(value).unwrap_or_default(),
+        None => Vec::new(),
+    };
+    stored
+        .into_iter()
+        .map(|d| FuzzyDuplication {
+            level: d.level,
+            original: FuzzyLocation {
+                path: d.original.path,
+                start_line: d.original.start_line,
+                end_line: d.original.end_line,
+            },
+            copy: FuzzyLocation {
+                path: d.copy.path,
+                start_line: d.copy.start_line,
+                end_line: d.copy.end_line,
+            },
+            similarity_bps: d.similarity_bps,
+            similarity_percent: sonda_core::similarity_percent(d.similarity_bps),
+        })
+        .collect()
 }
 
 #[derive(Serialize)]
@@ -356,6 +418,11 @@ pub async fn get_analysis(
             .bind(id)
             .fetch_one(pool)
             .await?;
+    let fuzzy: Option<Value> =
+        sqlx::query_scalar("SELECT fuzzy_duplications FROM analyses WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
 
     let neighbor = |cmp: &str, order: &str| {
         format!(
@@ -414,6 +481,7 @@ pub async fn get_analysis(
         previous: previous.map(|(id, sha)| Neighbor { id, sha }),
         next: next.map(|(id, sha)| Neighbor { id, sha }),
         rule_settings,
+        fuzzy_duplications: fuzzy_duplications(fuzzy),
     }))
 }
 
