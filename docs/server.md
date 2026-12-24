@@ -163,7 +163,10 @@ The report's optional `fuzzy_duplications` warnings
 analysis after validation: at most 10,000 entries, each at level
 `warning`, with safe relative paths that exist in the report, line ranges
 within the file's reported `lines`, `similarity_bps` in 0-10000, and a
-finite `similarity_percent` consistent with `bps / 100.0`. `similarity_bps`
+finite `similarity_percent` consistent with `bps / 100.0`. `metrics.lines`
+is required only for files referenced by a non-empty `fuzzy_duplications`;
+when fuzzy warnings are absent or empty, uploads without line counts are
+accepted, and a referenced file without `lines` gets a clear `422`. `similarity_bps`
 is canonical: the server stores the percentage derived from it. Malformed
 entries are a `422`, like other invalid uploads, and store nothing. A
 report without the field (fuzzy detection disabled, or an older CLI)
@@ -1041,7 +1044,12 @@ view, as in SonarQube: a **new code period** that starts at an analysis
   `newCodePeriod.fromScan` alongside it; the server's refresh and recount
   preserve all four fuzzy measures already stored in `measures`. The
   project page says which values come from the scan. Old/disabled scans
-  have null fuzzy measures, while enabled zero stays `0.0`.
+  have null fuzzy measures, while enabled zero stays `0.0`. Because these
+  new-code fuzzy values are scan-provided, moving the new-code period does
+  not recompute them: after a move they can disagree with the server's
+  recomputed new-line, coverage and issue measures and with values from
+  another scan. Exact duplication on new code keeps the same scan-provided
+  behavior.
 - **Admins can move the start** to a later analysis of the main branch, for
   example after a cleanup: `PUT /api/projects/{key}/new-code` with
   `{"analysis": id}`. That start wins over versions until an admin sends
@@ -1182,7 +1190,10 @@ filesystem, and follows the same read authentication as the other
 are returned, the end is clamped to the file's length, and `truncated`
 says when the request was cut by the cap or file end. The web app uses it
 for **Show code** on a fuzzy warning, opening Original and Copy panels in
-the drawer ([ADR-0043](adr/0043-fuzzy-duplication-server.md)).
+the drawer ([ADR-0043](adr/0043-fuzzy-duplication-server.md)). The web
+app's Fuzzy near-duplicates card shows the first 50 groups and first 50
+copies per group with Show all/Show fewer controls, keeping true totals in
+its headers.
 
 A branch's first analysis is its **baseline**: its issues are what was
 there, not new.

@@ -43,6 +43,49 @@ files are skipped: 979 of VS Code's.
   pairs, block size and alignment cells remain capped with deterministic
   warnings on the truncation caps themselves. Timing tests cover both
   ordinary large inputs and repetitive ones.
+  - Caps are global per scan. Capped output is partial and favors rare
+    anchors and earlier file/position order, so later files can get nothing.
+  - Recall limit: defaults `k = 5`, `w = 20` need about 24 consecutive equal
+    normalized tokens for an anchor. An ~80%-similar clone with an edit every
+    ~5 tokens may share no anchor and be missed; raising `min_similarity_bps`
+    does not recover missing anchors.
+  - Chaining is greedy: when the next seed does not continue the current
+    chain, `chain_seeds` closes it and starts another, which can fragment a
+    clone in repetitive code; `split_chain` only handles overlong chains.
+
+### Disabled fuzzy path: token and cache cost
+
+Measured on 2026-12-24 on Linux x86_64 (16 logical CPUs, 31 GiB RAM), release
+builds of `d861699` (base) and the PR head, fuzzy detection disabled and the
+default configuration. The repositories were shallow clones at
+[redis 8.12.2](https://github.com/redis/redis/tree/048c952b2e2625af56ed152431a18556804a322d)
+(`048c952b2e26`) and
+[spring-boot v4.2.1](https://github.com/spring-projects/spring-boot/tree/7d86639408f0a37eeb3fddb484b2dc393626a5c9)
+(`7d86639408f0`). Times are medians of 3 scans (warm cache and warm load are
+medians of 7 alternating runs); peak RSS is GNU time 1.9's `time -v` maximum
+resident set size.
+
+| Repository | Build | Tokens | Peak RSS, no/cold cache (MiB) | Cache (MB) | No cache | Cold cache | Warm cache | Warm cache load |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| redis | base `d861699` | 2,226,794 | 135 / 144 | 38.1 | 3.36 s | 3.41 s | 0.74 s | 125 ms |
+| redis | PR head | 2,226,794 | 156 / 168 | 56.0 | 3.39 s | 3.54 s | 0.79 s | 173 ms |
+| spring-boot | base `d861699` | 3,229,362 | 326 / 333 | 112.0 | 14.67 s | 15.51 s | 3.82 s | 384 ms |
+| spring-boot | PR head | 3,229,362 | 352 / 359 | 137.9 | 14.12 s | 15.01 s | 3.50 s | 433 ms |
+
+The token cache (`KEY.tok`) grows exactly from 12 to 20 bytes per token
+(redis 26.7 → 44.5 MB, spring-boot 38.8 → 64.6 MB), and total cache size
+grows 47% and 23% because the JSON entries are unchanged. Peak RSS rises
+about 21 and 26 MiB on the two repositories for the same reason. Scan times
+stay within run-to-run noise; the warm-cache load stage (the `-v` "analyzed
+files" stage, which includes reading and hashing sources) is about 48 ms
+slower on both repositories, hidden by warm-scan variation. The JSON reports
+from the base and PR-head binaries were byte-identical with fuzzy disabled.
+
+The measurement command per build, repository and cache state was:
+
+```sh
+time -v sonda scan REPO --no-gate -f json -o report.json [--cache=CACHE_DIR]
+```
 
 ## Scanning faster
 

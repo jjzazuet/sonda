@@ -49,7 +49,10 @@ validates and normalizes every entry, rejecting malformed input with
 - `original` and `copy` paths must pass `check_relative_path` and exist in
   the report's `files`;
 - `1 <= start_line <= end_line <=` the file's reported `lines`, and the
-  values must fit `i32`;
+  values must fit `i32`. A file's line count is required only when a non-empty
+  `fuzzy_duplications` references it: uploads with fuzzy absent or an empty
+  array may omit `metrics.lines`, while a referenced file without `lines` is
+  a clear `422`;
 - `0 <= similarity_bps <= 10_000`;
 - `similarity_percent` must be finite and agree with `bps / 100.0`.
 
@@ -91,7 +94,11 @@ editing and rejudge accept fuzzy conditions like any other metric.
 the server has no per-line fuzzy data to recompute them, so the scan's
 values are kept and the project page labels them as coming from the scan.
 The server's recount/refresh preserves all four fuzzy measures stored in
-`analyses.measures`.
+`analyses.measures`. Because these new-code fuzzy values are scan-provided,
+moving the new-code period does not recompute them; after a period change
+they can disagree with server-recomputed new-code values (`new_lines`,
+coverage, issue measures) and with values from another scan. Exact
+duplication on new code has the same scan-provided limitation.
 
 Overview drill-downs have no fuzzy drill. `drill_for` maps fuzzy metrics
 to the generic gate drill instead of the exact duplication drill, whose
@@ -153,7 +160,10 @@ computed on normalized tokens (100% means identical after the configured
 normalization, not necessarily byte-for-byte). Entries are grouped by
 their exact original span: the original is shown once with its copy count,
 and each copy keeps its own similarity percentage, full selectable path
-and line range, and **Show code** action. That opens the existing
+and line range, and **Show code** action. To keep a noisy scan (up to 10,000
+entries) from rendering all at once, the card shows the first 50 groups and
+the first 50 copies within each group, with **Show all**/**Show fewer**
+controls; headers keep the true total entry and copy counts. That opens the existing
 `Drawer`, lazily fetching both ranges through `analysisSource` and showing
 Original and Copy panels side by side on wide screens and stacked on
 narrow ones, with path, range, language, loading, retryable errors and
