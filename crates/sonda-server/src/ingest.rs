@@ -633,12 +633,12 @@ fn validate_files(report_files: &[File]) -> Result<CheckedFiles<'_>, ApiError> {
         if by_path.insert(&f.path, sha256).is_some() {
             return Err(invalid(format!("{} is listed twice", f.path)));
         }
-        let file_lines = f
-            .metrics
-            .get("lines")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| invalid(format!("{}: no reported line count", f.path)))?;
-        lines.insert(&f.path, file_lines);
+        if let Some(value) = f.metrics.get("lines") {
+            let file_lines = value
+                .as_u64()
+                .ok_or_else(|| invalid(format!("{}: invalid line count", f.path)))?;
+            lines.insert(&f.path, file_lines);
+        }
         check_file_coverage(f).map_err(|e| invalid(format!("{}: {e}", f.path)))?;
         files.push(StoredFile {
             path: f.path.clone(),
@@ -694,7 +694,12 @@ fn validate_fuzzy_duplications(
                     loc.path
                 ));
             }
-            let file_lines = lines.get(loc.path.as_str()).copied().unwrap_or(0);
+            let Some(&file_lines) = lines.get(loc.path.as_str()) else {
+                return Err(format!(
+                    "fuzzy duplication in {}, which has no reported line count",
+                    loc.path
+                ));
+            };
             if loc.start_line < 1
                 || loc.end_line < loc.start_line
                 || i32::try_from(loc.end_line).is_err()
@@ -1189,6 +1194,58 @@ mod tests {
         assert!(validate_fuzzy_duplications(Some(too_many), &by_path, &lines).is_err());
         let exact_cap = json!(vec![valid; MAX_FUZZY_DUPLICATIONS]);
         assert!(validate_fuzzy_duplications(Some(exact_cap), &by_path, &lines).is_ok());
+    }
+
+    #[test]
+    fn missing_line_counts_are_only_required_for_fuzzy_references() {
+        use serde_json::json;
+        let sha = "0".repeat(64);
+        let file = |include_lines: bool| -> File {
+            let mut value = json!({
+                "path": "a.js",
+                "language": "javascript",
+                "sha256": sha,
+            });
+            if include_lines {
+                value["lines"] = json!(10);
+            }
+            serde_json::from_value(value).unwrap()
+        };
+        let missing_lines = [file(false)];
+        let (stored, by_path, lines, _) = validate_files(&missing_lines).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert!(lines.is_empty(), "a missing line count is stored as absent");
+        let entry = json!([{
+            "level": "warning",
+            "original": { "path": "a.js", "start_line": 1, "end_line": 2 },
+            "copy": { "path": "a.js", "start_line": 8, "end_line": 10 },
+            "similarity_bps": 8000,
+            "similarity_percent": 80.0
+        }]);
+        // No fuzzy entries need line counts.
+        assert_eq!(
+            validate_fuzzy_duplications(None, &by_path, &lines).unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_fuzzy_duplications(Some(json!([])), &by_path, &lines).unwrap(),
+            Some(json!([]))
+        );
+        // A referenced file without `lines` is a clear error, not a range error.
+        let err = validate_fuzzy_duplications(Some(entry.clone()), &by_path, &lines).unwrap_err();
+        assert!(err.contains("no reported line count"), "{err}");
+        let present_lines = [file(true)];
+        let (_, _, with_lines, _) = validate_files(&present_lines).unwrap();
+        assert!(validate_fuzzy_duplications(Some(entry), &by_path, &with_lines).is_ok());
+        // A present but non-integer line count is still refused.
+        let bad = serde_json::from_value::<File>(json!({
+            "path": "a.js",
+            "language": "javascript",
+            "sha256": "0".repeat(64),
+            "lines": "ten",
+        }))
+        .unwrap();
+        assert!(validate_files(&[bad]).is_err());
     }
 
     #[test]

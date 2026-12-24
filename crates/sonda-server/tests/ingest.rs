@@ -314,6 +314,28 @@ async fn fuzzy_duplications_are_validated_and_stored() {
             .unwrap();
     assert_eq!(stored, Some(serde_json::json!([])));
 
+    // `metrics.lines` is only required for files a fuzzy warning references.
+    let mut no_lines = base.clone();
+    no_lines["report"]["files"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("lines");
+    let (status, summary) = upload(&db, &no_lines).await;
+    assert_eq!(status, StatusCode::CREATED, "{summary}");
+    let mut empty_fuzzy = no_lines.clone();
+    empty_fuzzy["report"]["fuzzy_duplications"] = serde_json::json!([]);
+    let (status, summary) = upload(&db, &empty_fuzzy).await;
+    assert_eq!(status, StatusCode::CREATED, "{summary}");
+    let mut referenced_no_lines = no_lines.clone();
+    referenced_no_lines["report"]["fuzzy_duplications"] = serde_json::json!([entry]);
+    let (status, json) = upload(&db, &referenced_no_lines).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+    let error = json["error"].as_str().unwrap();
+    assert!(
+        error.contains("no reported line count"),
+        "expected a clear line-count error in {error:?}"
+    );
+
     // Malformed entries are 422 and store nothing.
     let before: i64 = sqlx::query_scalar("SELECT count(*) FROM analyses")
         .fetch_one(&db.pool)
