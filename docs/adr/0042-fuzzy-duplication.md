@@ -114,38 +114,54 @@ The pass is deterministic and capped:
    (both bounded below by 1); at the defaults (`min_tokens = 100`) this is
    `k = 5`, `w = 20`. Each window keeps its leftmost minimum hash, emitted
    once per distinct position.
-2. **Anchor grouping and candidate pairs.** Anchors are sorted by
+2. **Anchor grouping and streamed candidate pairs.** Anchors are sorted by
    `(hash, file, position)` and grouped by equal hash. Groups are visited
-   rare first (`(occurrences, hash)`), so a limited pair budget is spent on
-   distinctive anchors rather than arbitrary hash order. Groups of up to
+   rare first (`(occurrences, hash)`), so limited exploration work is spent
+   on distinctive anchors rather than arbitrary hash order. Groups of up to
    `MAX_ALL_PAIRS_GROUP = 8` occurrences produce all non-overlapping pairs;
    larger groups pair a leader with each other occurrence. A group with
    more than `MAX_ANCHOR_SAMPLE = 64` occurrences is deterministically
    sampled to 64, preferring the first occurrence in each file and then
    filling in sorted order. Same-file pairs are skipped unless
-   `same_file = true`. Candidate pairs are capped at
-   `MAX_CANDIDATE_PAIRS = 10_000`; only hitting this cap emits a warning.
+   `same_file = true`. Eligible pairs are streamed directly into exact seed
+   extension instead of being truncated at a fixed first-N pair count.
    Sampling a frequent anchor is normal bounded policy, not a warning.
-3. **Exact seed extension.** A candidate's k-gram is verified token by token,
-   then extended left and right over equal normalized hashes, respecting
-   masked tokens, same-file non-overlap and `MAX_BLOCK_TOKENS = 2_000`.
-   Identical seeds are deduplicated.
-4. **Bounded seed chaining.** Seeds for the same file pair are merged when
-   they do not overlap, their gaps are at most `MAX_CHAIN_GAP = 256` tokens,
-   the merged span stays within `MAX_BLOCK_TOKENS`, the gap tokens are
-   unmasked, and a same-file chain keeps original and copy disjoint. If a
-   chain is rejected for similarity or quality and has a gap on both sides,
-   verification splits it at its widest divergent gap and retries the
+3. **Exact seed extension with a work budget.** A candidate's k-gram is
+   verified token by token, then extended left and right over equal
+   normalized hashes, respecting masked tokens, same-file non-overlap and
+   `MAX_BLOCK_TOKENS = 2_000`. Every token comparison is charged to a
+   deterministic `MAX_EXPLORATION_WORK = 16_000_000` comparison budget;
+   exhausting it stops exploration immediately without keeping a partial
+   seed and emits a warning. Identical seeds are deduplicated.
+4. **Bounded, evidence-ranked seed chaining.** Seeds for the same file pair
+   are merged when they do not overlap, their gaps are at most
+   `MAX_CHAIN_GAP = 256` tokens, the merged span stays within
+   `MAX_BLOCK_TOKENS`, the gap tokens are unmasked, and a same-file chain
+   keeps original and copy disjoint. Before verification, chains are sorted
+   by a total deterministic evidence key: maximum seed length, total seed
+   length, seed count, maximum span length (all descending), then file and
+   span bounds, seed range and original chain index (ascending). This keeps
+   strong local evidence from being starved by the verification cell budget.
+   If a chain is rejected for similarity or quality and has a gap on both
+   sides, verification splits it at its widest divergent gap and retries the
    pieces; one-sided gaps are edits scored by the alignment, not split. This
    keeps a distant chained seed from hiding a strong local block. Chaining is
    greedy: `chain_seeds` closes the current chain when the next seed does not
    continue it instead of skipping that seed or looking ahead, so repetitive
    code with seeds on other diagonals can fragment a clone. `split_chain`
-   only handles overlong chains; it does not repair greedy fragmentation.
-5. **Alignment verification.** A chain is verified with the normalized-token
-   LCS of its two spans (exact equal spans take the linear fast path).
-   Alignment cells are bounded by `MAX_VERIFICATION_CELLS = 10_000_000`
-   across the pass. The canonical score is:
+   only handles overlong chunks; it does not repair greedy fragmentation.
+5. **Alignment verification.** Before the normalized-token LCS, zero-cell
+   checks reject chains that fail both-span `min_tokens` or `min_lines`,
+   and—when the chain's seeds prove `matched >= min_tokens`—return `Split`
+   for an impossible integer length ratio
+   (`min(a_len, b_len) * 10000 < min_similarity_bps * max(a_len, b_len)`,
+   computed in `u64`) or a failed distinct-token/unique-gram quality check,
+   preserving local sub-block recovery. Exact equal spans still take the
+   linear fast path without alignment cells. Remaining chains are verified
+   with the normalized-token LCS of their two spans. Alignment cells are
+   bounded by `MAX_VERIFICATION_CELLS = 10_000_000` across the pass; a chain
+   that does not fit the remaining budget is skipped without breaking later
+   smaller chains. The canonical score is:
 
    ```text
    similarity_bps = matched * 10000 / max(original_tokens, copy_tokens)
@@ -164,13 +180,15 @@ The pass is deterministic and capped:
 6. **Disjoint output.** Verified blocks are sorted by copy file, copy start
    token, similarity descending, longer copy span descending, then original
    file/start/end token as deterministic tie-breaks; overlapping copy spans
-   are dropped, mirroring the exact detector's disjoint-copy rule.
-7. **Caps.** Only real result-truncation budgets emit deterministic warnings:
-   the candidate-pair cap, the block-size cap and the verification-cell cap.
-   No cap depends on thread timing or `HashMap` order. Caps are global to the
-   scan, so capped output is partial: pair generation favors rare anchors
-   and then anchor hash/file/position order, and chains are verified in
-   file-index order, so later files can get nothing once a cap is reached.
+   are dropped, mirroring the exact detector's disjoint-copy rule. Chain
+   verification order never changes this final output order.
+7. **Caps.** Only real work/result-truncation budgets emit deterministic
+   warnings: the exploration token-comparison budget, the block-size cap
+   and the verification-cell cap. No cap depends on thread timing or
+   `HashMap` order. Caps are global to the scan, so capped output is partial:
+   pair exploration favors rare anchors and then anchor hash/file/position
+   order, while verification favors chains with stronger seed evidence
+   before deterministic tie-breaks.
 
 ### Report, text and SARIF
 
@@ -222,11 +240,12 @@ these changes.
   so old cache entries are misses.
 - Matching is approximate by design: winnowing requires a shared anchor
   (`k + w - 1` normalized tokens at defaults), blocks over 2,000 tokens are
-  truncated with a warning, and alignment is bounded by the verification
-  budget. Frequent anchors are sampled deterministically rather than
-  skipped, and ordering groups rare first keeps the pair budget useful;
-  these bounds keep work near-linear and deterministic on hostile or
-  repetitive input.
+  truncated with a warning, seed exploration is bounded by a deterministic
+  token-comparison budget, and alignment is bounded by the verification
+  cell budget. Frequent anchors are sampled deterministically rather than
+  skipped, ordering groups rare first and ranking chains by seed evidence
+  both keep limited budgets useful; these bounds keep work bounded and
+  deterministic on hostile or repetitive input.
 - Each cached token grows from 12 to 20 bytes, a modest increase in cache
   size for the normalized hash; measured disabled-path memory, cache and
   hydration costs are in [docs/performance.md](../performance.md#disabled-fuzzy-path-token-and-cache-cost).

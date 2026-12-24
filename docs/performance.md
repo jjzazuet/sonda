@@ -39,19 +39,25 @@ files are skipped: 979 of VS Code's.
 - **Fuzzy near-duplicates** are off by default. When enabled
   ([ADR-0042](adr/0042-fuzzy-duplication.md)), rare-first anchor groups,
   leader pairing for common groups and deterministic 64-occurrence sampling
-  keep candidate generation bounded on ordinary and hostile input; candidate
-  pairs, block size and alignment cells remain capped with deterministic
-  warnings on the truncation caps themselves. Timing tests cover both
-  ordinary large inputs and repetitive ones.
+  bound candidate generation. Candidate pairs stream directly into exact
+  seed extension under a deterministic token-comparison work budget
+  (16,000,000 comparisons; about 0.84M on redis and 0.63M on spring-boot),
+  with a warning if exhausted. Verification skips chains that fail
+  zero-cell token/line/length-ratio/quality checks and ranks the rest by seed
+  evidence, so the 10,000,000 alignment-cell cap goes to strong local
+  matches first; block size, seed exploration work and alignment cells remain
+  capped with deterministic warnings on the truncation caps themselves.
+  Timing tests cover both ordinary large inputs and repetitive ones.
   - Caps are global per scan. Capped output is partial and favors rare
-    anchors and earlier file/position order, so later files can get nothing.
+    anchors and stronger seed evidence; the final block list is still sorted
+    deterministically.
   - Recall limit: defaults `k = 5`, `w = 20` need about 24 consecutive equal
     normalized tokens for an anchor. An ~80%-similar clone with an edit every
     ~5 tokens may share no anchor and be missed; raising `min_similarity_bps`
     does not recover missing anchors.
   - Chaining is greedy: when the next seed does not continue the current
     chain, `chain_seeds` closes it and starts another, which can fragment a
-    clone in repetitive code; `split_chain` only handles overlong chains.
+    clone in repetitive code; `split_chain` only handles overlong chunks.
 
 ### Disabled fuzzy path: token and cache cost
 

@@ -121,10 +121,14 @@ near copies with renamed identifiers or changed literal values:
   references (ADR-0042 has an example).
 - Anchor groups are visited rare first; large groups pair with a leader and
   groups over 64 occurrences are sampled deterministically (not reported as
-  a warning). Only the candidate-pair cap, 2,000-token block cap and
-  verification-cell cap add a diagnostic warning. These caps are global to
-  the scan, so capped output is partial: it favors rare anchors and earlier
-  file/position order, and later files can get nothing.
+  a warning). Candidate pairs stream directly into seed extension under a
+  deterministic token-comparison work budget (16,000,000 comparisons), so
+  normal scans aren't cut off after a fixed number of pairs. Only that
+  exploration budget, the 2,000-token block cap and the verification-cell
+  cap add a diagnostic warning. Chains are verified in descending seed
+  evidence order (longest seed first), so a tight cell budget favors strong
+  local matches; capped output is still partial, and the final block list
+  remains sorted deterministically.
 - Recall limit: with the default `k = 5`, `w = 20`, an anchor needs about 24
   consecutive equal normalized tokens. An ~80%-similar clone with an edit
   every ~5 tokens may share no anchor and be missed; raising

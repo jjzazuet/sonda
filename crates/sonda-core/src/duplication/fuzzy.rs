@@ -12,9 +12,9 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, VecDeque};
 
 const MAX_ANCHOR_SAMPLE: usize = 64;
-const MAX_CANDIDATE_PAIRS: usize = 10_000;
 const MAX_BLOCK_TOKENS: usize = 2_000;
 const MAX_CHAIN_GAP: usize = 256;
+const MAX_EXPLORATION_WORK: u64 = 16_000_000;
 const MAX_VERIFICATION_CELLS: u64 = 10_000_000;
 const WINNOW_K: usize = 5;
 const WINNOW_W: usize = 20;
@@ -69,8 +69,7 @@ pub fn detect_fuzzy(
     let (k, w) = winnowing_params(opts.min_tokens);
     let anchors = collect_anchors(files, &mask, k, w);
     let mut caps = Caps::default();
-    let pairs = candidate_pairs(&anchors, k, &opts, &mut caps);
-    let seeds = seeds_from_pairs(files, &mask, k, &pairs, &mut caps);
+    let seeds = explore_seeds(files, &mask, &anchors, k, &opts, &mut caps);
     let chains = chain_seeds(&mask, &seeds);
     let blocks = verify_chains(files, &chains, &seeds, &opts, &mut caps);
     let blocks = disjoint_blocks(files.len(), blocks);
@@ -145,7 +144,7 @@ fn prefix_counts(flags: &[bool]) -> Vec<usize> {
 
 #[derive(Default)]
 struct Caps {
-    candidate_cap: bool,
+    exploration_cap: bool,
     block_cap: bool,
     verification_cap: bool,
 }
@@ -153,9 +152,9 @@ struct Caps {
 impl Caps {
     fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
-        if self.candidate_cap {
+        if self.exploration_cap {
             out.push(format!(
-                "fuzzy duplication: stopped after {MAX_CANDIDATE_PAIRS} candidate pairs"
+                "fuzzy duplication: stopped exploring candidate seeds after {MAX_EXPLORATION_WORK} token comparisons"
             ));
         }
         if self.block_cap {
@@ -286,29 +285,28 @@ fn winnow(hashes: &[u64], w: usize) -> Vec<usize> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Candidate {
-    fa: usize,
-    pa: usize,
-    fb: usize,
-    pb: usize,
+enum Visit {
+    Continue,
+    Stop,
 }
 
-fn candidate_pairs(
+/// Stream candidate pairs from anchor groups in rare-first order, stopping
+/// as soon as `visit` returns `Stop`.
+fn visit_candidate_pairs(
     anchors: &[Anchor],
     k: usize,
     opts: &FuzzyOptions,
-    caps: &mut Caps,
-) -> Vec<Candidate> {
-    let mut pairs = Vec::new();
+    visit: &mut impl FnMut(Anchor, Anchor) -> Visit,
+) -> Visit {
     for (start, end) in anchor_groups(anchors) {
-        if !add_group_pairs(&anchors[start..end], k, opts, &mut pairs, caps) {
-            break;
+        if visit_group_pairs(&anchors[start..end], k, opts, visit) == Visit::Stop {
+            return Visit::Stop;
         }
     }
-    pairs
+    Visit::Continue
 }
 
-/// Ranges of equal-hash anchors, rare first so a pair budget is spent on
+/// Ranges of equal-hash anchors, rare first so exploration budget is spent on
 /// distinctive anchors before common ones, with the hash as a stable tie-break.
 fn anchor_groups(anchors: &[Anchor]) -> Vec<(usize, usize)> {
     let mut groups = Vec::new();
@@ -327,33 +325,23 @@ fn anchor_groups(anchors: &[Anchor]) -> Vec<(usize, usize)> {
     groups
 }
 
-/// Pair the members of one anchor group, returning `false` when the global
-/// candidate-pair cap was hit.
-fn add_group_pairs(
+fn visit_group_pairs(
     group: &[Anchor],
     k: usize,
     opts: &FuzzyOptions,
-    pairs: &mut Vec<Candidate>,
-    caps: &mut Caps,
-) -> bool {
-    if group.len() > MAX_ANCHOR_SAMPLE {
-        let sampled = sample_group(group);
-        return pair_group(&sampled, k, opts, pairs, caps);
-    }
-    pair_group(group, k, opts, pairs, caps)
-}
-
-fn pair_group(
-    group: &[Anchor],
-    k: usize,
-    opts: &FuzzyOptions,
-    pairs: &mut Vec<Candidate>,
-    caps: &mut Caps,
-) -> bool {
-    if group.len() <= MAX_ALL_PAIRS_GROUP {
-        add_all_pairs(group, k, opts, pairs, caps)
+    visit: &mut impl FnMut(Anchor, Anchor) -> Visit,
+) -> Visit {
+    let sampled;
+    let group = if group.len() > MAX_ANCHOR_SAMPLE {
+        sampled = sample_group(group);
+        sampled.as_slice()
     } else {
-        add_leader_pairs(group, k, opts, pairs, caps)
+        group
+    };
+    if group.len() <= MAX_ALL_PAIRS_GROUP {
+        visit_all_pairs(group, k, opts, visit)
+    } else {
+        visit_leader_pairs(group, k, opts, visit)
     }
 }
 
@@ -380,73 +368,53 @@ fn sample_group(group: &[Anchor]) -> Vec<Anchor> {
     chosen.into_iter().map(|index| group[index]).collect()
 }
 
-fn add_all_pairs(
+fn visit_all_pairs(
     group: &[Anchor],
     k: usize,
     opts: &FuzzyOptions,
-    pairs: &mut Vec<Candidate>,
-    caps: &mut Caps,
-) -> bool {
+    visit: &mut impl FnMut(Anchor, Anchor) -> Visit,
+) -> Visit {
     for (offset, first) in group.iter().enumerate() {
-        if !add_pairs_with_leader(first, &group[offset + 1..], k, opts, pairs, caps) {
-            return false;
+        if visit_pairs_with_leader(*first, &group[offset + 1..], k, opts, visit) == Visit::Stop {
+            return Visit::Stop;
         }
     }
-    true
+    Visit::Continue
 }
 
-fn add_leader_pairs(
+fn visit_leader_pairs(
     group: &[Anchor],
     k: usize,
     opts: &FuzzyOptions,
-    pairs: &mut Vec<Candidate>,
-    caps: &mut Caps,
-) -> bool {
+    visit: &mut impl FnMut(Anchor, Anchor) -> Visit,
+) -> Visit {
     let Some((first, rest)) = group.split_first() else {
-        return true;
+        return Visit::Continue;
     };
-    add_pairs_with_leader(first, rest, k, opts, pairs, caps)
+    visit_pairs_with_leader(*first, rest, k, opts, visit)
 }
 
-fn add_pairs_with_leader(
-    first: &Anchor,
+fn visit_pairs_with_leader(
+    first: Anchor,
     rest: &[Anchor],
     k: usize,
     opts: &FuzzyOptions,
-    pairs: &mut Vec<Candidate>,
-    caps: &mut Caps,
-) -> bool {
-    for second in rest {
-        if !add_pair(first, second, k, opts, pairs, caps) {
-            return false;
+    visit: &mut impl FnMut(Anchor, Anchor) -> Visit,
+) -> Visit {
+    for &second in rest {
+        if !eligible_pair(&first, &second, k, opts) {
+            continue;
+        }
+        if visit(first, second) == Visit::Stop {
+            return Visit::Stop;
         }
     }
-    true
+    Visit::Continue
 }
 
-fn add_pair(
-    first: &Anchor,
-    second: &Anchor,
-    k: usize,
-    opts: &FuzzyOptions,
-    pairs: &mut Vec<Candidate>,
-    caps: &mut Caps,
-) -> bool {
+fn eligible_pair(first: &Anchor, second: &Anchor, k: usize, opts: &FuzzyOptions) -> bool {
     let same_file = first.file == second.file;
-    if same_file && (!opts.same_file || second.pos - first.pos < k) {
-        return true;
-    }
-    if pairs.len() >= MAX_CANDIDATE_PAIRS {
-        caps.candidate_cap = true;
-        return false;
-    }
-    pairs.push(Candidate {
-        fa: first.file,
-        pa: first.pos,
-        fb: second.file,
-        pb: second.pos,
-    });
-    true
+    !(same_file && (!opts.same_file || second.pos - first.pos < k))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -458,103 +426,252 @@ struct Seed {
     len: usize,
 }
 
-fn seeds_from_pairs(
+#[derive(Debug, Clone, Copy)]
+struct WorkBudget {
+    remaining: u64,
+}
+
+impl WorkBudget {
+    fn new(limit: u64) -> Self {
+        Self { remaining: limit }
+    }
+
+    fn charge(&mut self) -> bool {
+        if self.remaining == 0 {
+            return false;
+        }
+        self.remaining -= 1;
+        true
+    }
+}
+
+enum ExtendOutcome {
+    Seed(Seed),
+    NoSeed,
+    Exhausted,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Extent {
+    a0: usize,
+    b0: usize,
+    len: usize,
+}
+
+fn explore_seeds(
     files: &[&[Token]],
     mask: &Mask,
+    anchors: &[Anchor],
     k: usize,
-    pairs: &[Candidate],
+    opts: &FuzzyOptions,
     caps: &mut Caps,
 ) -> Vec<Seed> {
-    let mut seeds = Vec::with_capacity(pairs.len());
-    for &pair in pairs {
-        if let Some(seed) = extend_pair(files, mask, k, pair, caps) {
+    let mut work = WorkBudget::new(MAX_EXPLORATION_WORK);
+    explore_seeds_with_budget(files, mask, anchors, k, opts, caps, &mut work)
+}
+
+fn explore_seeds_with_budget(
+    files: &[&[Token]],
+    mask: &Mask,
+    anchors: &[Anchor],
+    k: usize,
+    opts: &FuzzyOptions,
+    caps: &mut Caps,
+    work: &mut WorkBudget,
+) -> Vec<Seed> {
+    let mut seeds = Vec::new();
+    let mut exhausted = false;
+    visit_candidate_pairs(anchors, k, opts, &mut |first, second| match extend_pair(
+        files, mask, k, first, second, work, caps,
+    ) {
+        ExtendOutcome::Seed(seed) => {
             seeds.push(seed);
+            Visit::Continue
         }
+        ExtendOutcome::NoSeed => Visit::Continue,
+        ExtendOutcome::Exhausted => {
+            exhausted = true;
+            Visit::Stop
+        }
+    });
+    if exhausted {
+        caps.exploration_cap = true;
     }
     seeds.sort_unstable();
     seeds.dedup();
     seeds
 }
 
+/// Charge one token comparison; `None` means the exploration budget ran out.
+fn charged_same_norm(
+    work: &mut WorkBudget,
+    a: &[Token],
+    i: usize,
+    b: &[Token],
+    j: usize,
+) -> Option<bool> {
+    work.charge().then(|| same_norm(a, i, b, j))
+}
+
+fn anchor_matches(
+    work: &mut WorkBudget,
+    ta: &[Token],
+    tb: &[Token],
+    a: usize,
+    b: usize,
+    k: usize,
+) -> Option<bool> {
+    for offset in 0..k {
+        match charged_same_norm(work, ta, a + offset, tb, b + offset) {
+            None => return None,
+            Some(false) => return Some(false),
+            Some(true) => {}
+        }
+    }
+    Some(true)
+}
+
+fn extend_left(
+    work: &mut WorkBudget,
+    ta: &[Token],
+    tb: &[Token],
+    mask: &Mask,
+    pair: (Anchor, Anchor),
+    extent: &mut Extent,
+    max_len: usize,
+) -> Option<()> {
+    let (first, second) = pair;
+    while extent.len < max_len
+        && extent.a0 > 0
+        && extent.b0 > 0
+        && mask.active(first.file, extent.a0 - 1)
+        && mask.active(second.file, extent.b0 - 1)
+    {
+        match charged_same_norm(work, ta, extent.a0 - 1, tb, extent.b0 - 1) {
+            None => return None,
+            Some(false) => break,
+            Some(true) => {
+                extent.a0 -= 1;
+                extent.b0 -= 1;
+                extent.len += 1;
+            }
+        }
+    }
+    Some(())
+}
+
+fn extend_right(
+    work: &mut WorkBudget,
+    ta: &[Token],
+    tb: &[Token],
+    mask: &Mask,
+    pair: (Anchor, Anchor),
+    extent: &mut Extent,
+    max_len: usize,
+) -> Option<()> {
+    let (first, second) = pair;
+    while extent.len < max_len
+        && mask.active(first.file, extent.a0 + extent.len)
+        && mask.active(second.file, extent.b0 + extent.len)
+    {
+        match charged_same_norm(work, ta, extent.a0 + extent.len, tb, extent.b0 + extent.len) {
+            None => return None,
+            Some(false) => break,
+            Some(true) => extent.len += 1,
+        }
+    }
+    Some(())
+}
+
+fn further_match(
+    work: &mut WorkBudget,
+    ta: &[Token],
+    tb: &[Token],
+    mask: &Mask,
+    pair: (Anchor, Anchor),
+    extent: Extent,
+) -> Option<bool> {
+    let (first, second) = pair;
+    let left = if extent.a0 > 0
+        && extent.b0 > 0
+        && mask.active(first.file, extent.a0 - 1)
+        && mask.active(second.file, extent.b0 - 1)
+    {
+        charged_same_norm(work, ta, extent.a0 - 1, tb, extent.b0 - 1)?
+    } else {
+        false
+    };
+    let right = if mask.active(first.file, extent.a0 + extent.len)
+        && mask.active(second.file, extent.b0 + extent.len)
+    {
+        charged_same_norm(work, ta, extent.a0 + extent.len, tb, extent.b0 + extent.len)?
+    } else {
+        false
+    };
+    Some(left || right)
+}
+
 fn extend_pair(
     files: &[&[Token]],
     mask: &Mask,
     k: usize,
-    pair: Candidate,
+    first: Anchor,
+    second: Anchor,
+    work: &mut WorkBudget,
     caps: &mut Caps,
-) -> Option<Seed> {
-    let ta = files.get(pair.fa)?;
-    let tb = files.get(pair.fb)?;
-    if pair.pa.saturating_add(k) > ta.len() || pair.pb.saturating_add(k) > tb.len() {
-        return None;
+) -> ExtendOutcome {
+    let Some(ta) = files.get(first.file) else {
+        return ExtendOutcome::NoSeed;
+    };
+    let Some(tb) = files.get(second.file) else {
+        return ExtendOutcome::NoSeed;
+    };
+    if first.pos.saturating_add(k) > ta.len() || second.pos.saturating_add(k) > tb.len() {
+        return ExtendOutcome::NoSeed;
     }
-    for offset in 0..k {
-        if !same_norm(ta, pair.pa + offset, tb, pair.pb + offset) {
-            return None;
-        }
+    match anchor_matches(work, ta, tb, first.pos, second.pos, k) {
+        None => return ExtendOutcome::Exhausted,
+        Some(false) => return ExtendOutcome::NoSeed,
+        Some(true) => {}
     }
-    let same_file = pair.fa == pair.fb;
+    let same_file = first.file == second.file;
     let delta = if same_file {
-        pair.pb.checked_sub(pair.pa)?
+        match second.pos.checked_sub(first.pos) {
+            Some(delta) => delta,
+            None => return ExtendOutcome::NoSeed,
+        }
     } else {
         MAX_BLOCK_TOKENS
     };
     if same_file && delta < k {
-        return None;
+        return ExtendOutcome::NoSeed;
     }
     let max_len = delta.min(MAX_BLOCK_TOKENS);
-    let (mut a0, mut b0, mut len) = (pair.pa, pair.pb, k);
-    while len < max_len
-        && a0 > 0
-        && b0 > 0
-        && mask.active(pair.fa, a0 - 1)
-        && mask.active(pair.fb, b0 - 1)
-        && same_norm(ta, a0 - 1, tb, b0 - 1)
-    {
-        a0 -= 1;
-        b0 -= 1;
-        len += 1;
+    let mut extent = Extent {
+        a0: first.pos,
+        b0: second.pos,
+        len: k,
+    };
+    if extend_left(work, ta, tb, mask, (first, second), &mut extent, max_len).is_none() {
+        return ExtendOutcome::Exhausted;
     }
-    while len < max_len
-        && mask.active(pair.fa, a0 + len)
-        && mask.active(pair.fb, b0 + len)
-        && same_norm(ta, a0 + len, tb, b0 + len)
-    {
-        len += 1;
+    if extend_right(work, ta, tb, mask, (first, second), &mut extent, max_len).is_none() {
+        return ExtendOutcome::Exhausted;
     }
-    if max_len == MAX_BLOCK_TOKENS
-        && len == MAX_BLOCK_TOKENS
-        && further_match(ta, tb, mask, &pair, a0, b0, len)
-    {
-        caps.block_cap = true;
+    if max_len == MAX_BLOCK_TOKENS && extent.len == MAX_BLOCK_TOKENS {
+        match further_match(work, ta, tb, mask, (first, second), extent) {
+            None => return ExtendOutcome::Exhausted,
+            Some(true) => caps.block_cap = true,
+            Some(false) => {}
+        }
     }
-    Some(Seed {
-        fa: pair.fa,
-        fb: pair.fb,
-        a0,
-        b0,
-        len,
+    ExtendOutcome::Seed(Seed {
+        fa: first.file,
+        fb: second.file,
+        a0: extent.a0,
+        b0: extent.b0,
+        len: extent.len,
     })
-}
-
-fn further_match(
-    ta: &[Token],
-    tb: &[Token],
-    mask: &Mask,
-    pair: &Candidate,
-    a0: usize,
-    b0: usize,
-    len: usize,
-) -> bool {
-    let left = a0 > 0
-        && b0 > 0
-        && mask.active(pair.fa, a0 - 1)
-        && mask.active(pair.fb, b0 - 1)
-        && same_norm(ta, a0 - 1, tb, b0 - 1);
-    let right = mask.active(pair.fa, a0 + len)
-        && mask.active(pair.fb, b0 + len)
-        && same_norm(ta, a0 + len, tb, b0 + len);
-    left || right
 }
 
 fn same_norm(a: &[Token], i: usize, b: &[Token], j: usize) -> bool {
@@ -564,7 +681,7 @@ fn same_norm(a: &[Token], i: usize, b: &[Token], j: usize) -> bool {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Chain {
     fa: usize,
     fb: usize,
@@ -663,6 +780,63 @@ fn verify_chains(
     verify_chains_with_budget(files, chains, seeds, opts, &mut budget, caps)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ChainRank {
+    max_seed_len: Reverse<usize>,
+    sum_seed_len: Reverse<usize>,
+    seed_count: Reverse<usize>,
+    max_span_len: Reverse<usize>,
+    fa: usize,
+    fb: usize,
+    a_start: usize,
+    a_end: usize,
+    b_start: usize,
+    b_end: usize,
+    seed_start: usize,
+    seed_end: usize,
+    origin_index: usize,
+}
+
+/// Evidence-ranked verification order: chains with longer and more seeds
+/// verify first, so a limited cell budget favors strong local evidence over
+/// arbitrary file order. The key is a total deterministic order; the final
+/// block order still comes from `disjoint_blocks`.
+fn rank_chains(chains: &[Chain], seeds: &[Seed]) -> Vec<Chain> {
+    let mut ranked: Vec<(usize, Chain)> = chains.iter().copied().enumerate().collect();
+    ranked.sort_unstable_by_key(|&(origin, chain)| chain_rank(chain, seeds, origin));
+    ranked.into_iter().map(|(_, chain)| chain).collect()
+}
+
+fn chain_rank(chain: Chain, seeds: &[Seed], origin_index: usize) -> ChainRank {
+    let mut max_seed_len = 0usize;
+    let mut sum_seed_len = 0usize;
+    if let Some(range) = seeds.get(chain.seed_start..chain.seed_end) {
+        for seed in range {
+            max_seed_len = max_seed_len.max(seed.len);
+            sum_seed_len = sum_seed_len.saturating_add(seed.len);
+        }
+    }
+    let max_span_len = chain
+        .a_end
+        .saturating_sub(chain.a_start)
+        .max(chain.b_end.saturating_sub(chain.b_start));
+    ChainRank {
+        max_seed_len: Reverse(max_seed_len),
+        sum_seed_len: Reverse(sum_seed_len),
+        seed_count: Reverse(chain.seed_end.saturating_sub(chain.seed_start)),
+        max_span_len: Reverse(max_span_len),
+        fa: chain.fa,
+        fb: chain.fb,
+        a_start: chain.a_start,
+        a_end: chain.a_end,
+        b_start: chain.b_start,
+        b_end: chain.b_end,
+        seed_start: chain.seed_start,
+        seed_end: chain.seed_end,
+        origin_index,
+    }
+}
+
 fn verify_chains_with_budget(
     files: &[&[Token]],
     chains: &[Chain],
@@ -672,7 +846,7 @@ fn verify_chains_with_budget(
     caps: &mut Caps,
 ) -> Vec<FuzzyBlock> {
     let mut blocks = Vec::new();
-    for &chain in chains {
+    for chain in rank_chains(chains, seeds) {
         // A chain too large for the remaining budget is skipped; the budget
         // stays exhausted for the pass, but a later smaller chain can still
         // fit and verify.
@@ -696,7 +870,7 @@ fn verify_chain_with_splits(
 ) {
     let mut pending = vec![chain];
     while let Some(chain) = pending.pop() {
-        match verify_chain(files, &chain, opts, budget, caps) {
+        match verify_chain(files, &chain, seeds, opts, budget, caps) {
             ChainCheck::Block(block) => blocks.push(block),
             ChainCheck::Rejected => {}
             ChainCheck::Split => {
@@ -759,6 +933,7 @@ fn chain_for_range(seeds: &[Seed], start: usize, end: usize) -> Option<Chain> {
     })
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum ChainCheck {
     Block(FuzzyBlock),
     Rejected,
@@ -769,6 +944,7 @@ enum ChainCheck {
 fn verify_chain(
     files: &[&[Token]],
     chain: &Chain,
+    seeds: &[Seed],
     opts: &FuzzyOptions,
     budget: &mut u64,
     caps: &mut Caps,
@@ -782,13 +958,72 @@ fn verify_chain(
     ) else {
         return ChainCheck::Rejected;
     };
-    if a.len().min(b.len()) < opts.min_tokens {
+    let original = span(chain.fa, a, chain.a_start);
+    let copy = span(chain.fb, b, chain.b_start);
+    let max_len = a.len().max(b.len());
+    if max_len == 0
+        || a.len().min(b.len()) < opts.min_tokens
+        || span_lines(&original) < opts.min_lines
+        || span_lines(&copy) < opts.min_lines
+    {
         return ChainCheck::Rejected;
+    }
+    if let Some(check) = pre_lcs_check(chain, seeds, a, b, opts) {
+        return check;
     }
     let Some(matched) = verified_matches(a, b, budget, caps) else {
         return ChainCheck::Budget;
     };
     check_block(chain, a, b, matched, opts)
+}
+
+fn span_lines(span: &Span) -> usize {
+    span.end_line - span.start_line + 1
+}
+
+/// Cheap zero-cell rejections that can be decided before computing the LCS.
+/// The similarity-ratio and quality checks return `Split` so a local sub-block
+/// can still be recovered. They only run when the chain's seeds prove
+/// `matched >= min_tokens`; otherwise the LCS must decide between `Rejected`
+/// and `Split` exactly as before.
+fn pre_lcs_check(
+    chain: &Chain,
+    seeds: &[Seed],
+    a: &[Token],
+    b: &[Token],
+    opts: &FuzzyOptions,
+) -> Option<ChainCheck> {
+    if chain_seed_lower_bound(chain, seeds) < opts.min_tokens {
+        return None;
+    }
+    let min_len = a.len().min(b.len()) as u64;
+    let max_len = a.len().max(b.len()) as u64;
+    if min_len.saturating_mul(10_000) < u64::from(opts.min_similarity_bps).saturating_mul(max_len) {
+        return Some(ChainCheck::Split);
+    }
+    if !passes_quality(a, b, opts) {
+        return Some(ChainCheck::Split);
+    }
+    None
+}
+
+/// A valid chain's seeds are disjoint matching runs in increasing order, so
+/// their total length is a lower bound on the verified LCS length.
+fn chain_seed_lower_bound(chain: &Chain, seeds: &[Seed]) -> usize {
+    let Some(range) = seeds.get(chain.seed_start..chain.seed_end) else {
+        return 0;
+    };
+    range
+        .iter()
+        .filter(|seed| {
+            seed.fa == chain.fa
+                && seed.fb == chain.fb
+                && seed.a0 >= chain.a_start
+                && seed.a0.saturating_add(seed.len) <= chain.a_end
+                && seed.b0 >= chain.b_start
+                && seed.b0.saturating_add(seed.len) <= chain.b_end
+        })
+        .fold(0usize, |sum, seed| sum.saturating_add(seed.len))
 }
 
 fn file_pair<'a>(files: &'a [&'a [Token]], chain: &Chain) -> Option<(&'a [Token], &'a [Token])> {
@@ -823,8 +1058,8 @@ fn check_block(
     let original = span(chain.fa, a, chain.a_start);
     let copy = span(chain.fb, b, chain.b_start);
     if matched < opts.min_tokens
-        || original.end_line - original.start_line + 1 < opts.min_lines
-        || copy.end_line - copy.start_line + 1 < opts.min_lines
+        || span_lines(&original) < opts.min_lines
+        || span_lines(&copy) < opts.min_lines
     {
         return ChainCheck::Rejected;
     }
@@ -1161,6 +1396,265 @@ mod tests {
     }
 
     #[test]
+    fn verification_ranks_chains_by_seed_evidence() {
+        let chain = |a_start, a_end, b_start, b_end, seed_start, seed_end| Chain {
+            fa: 0,
+            fb: 1,
+            a_start,
+            a_end,
+            b_start,
+            b_end,
+            seed_start,
+            seed_end,
+        };
+        let seed = |a0, b0, len| Seed {
+            fa: 0,
+            fb: 1,
+            a0,
+            b0,
+            len,
+        };
+        let seeds = [seed(0, 0, 5), seed(100, 100, 20), seed(200, 200, 20)];
+        let low = chain(0, 5, 0, 5, 0, 1);
+        let high = chain(0, 120, 0, 120, 0, 2);
+        let ranked = rank_chains(&[low, high], &seeds);
+        assert_eq!(ranked, vec![high, low], "longer max seed verifies first");
+
+        let short_sum = chain(0, 40, 0, 40, 1, 2);
+        let long_sum = chain(0, 40, 0, 40, 1, 3);
+        let ranked = rank_chains(&[short_sum, long_sum], &seeds);
+        assert_eq!(
+            ranked,
+            vec![long_sum, short_sum],
+            "equal max seed breaks ties by total seed length"
+        );
+
+        let lower_fa = chain(0, 40, 0, 40, 1, 3);
+        let higher_fa = Chain {
+            fa: 0,
+            fb: 2,
+            ..lower_fa
+        };
+        let ranked = rank_chains(&[higher_fa, lower_fa], &seeds);
+        assert_eq!(ranked, vec![lower_fa, higher_fa], "file ids break ties");
+        assert_eq!(
+            rank_chains(&[lower_fa, higher_fa], &seeds),
+            ranked,
+            "ranking does not depend on input order"
+        );
+    }
+
+    #[test]
+    fn pre_lcs_checks_reject_and_split_without_cells() {
+        let chain = |a_end, b_end| Chain {
+            fa: 0,
+            fb: 1,
+            a_start: 0,
+            a_end,
+            b_start: 0,
+            b_end,
+            seed_start: 0,
+            seed_end: 1,
+        };
+        let seed = Seed {
+            fa: 0,
+            fb: 1,
+            a0: 0,
+            b0: 0,
+            len: 5,
+        };
+        let seeds = [seed];
+
+        // Both-span min_tokens and min_lines rejections are zero-cell.
+        let a = stream(0, 0, 20, 10);
+        let b = stream(0, 100, 20, 10);
+        let files = [a.as_slice(), b.as_slice()];
+        let mut budget = 100u64;
+        let mut caps = Caps::default();
+        let too_short = opts(21, 1, 8000);
+        assert_eq!(
+            verify_chain(
+                &files,
+                &chain(20, 20),
+                &seeds,
+                &too_short,
+                &mut budget,
+                &mut caps
+            ),
+            ChainCheck::Rejected
+        );
+        let too_few_lines = opts(5, 3, 8000);
+        assert_eq!(
+            verify_chain(
+                &files,
+                &chain(20, 20),
+                &seeds,
+                &too_few_lines,
+                &mut budget,
+                &mut caps
+            ),
+            ChainCheck::Rejected
+        );
+        assert_eq!(budget, 100, "line and token rejections consume no cells");
+
+        // Exact ratio boundary: 8/10 * 10000 == 8000 passes and scores 8000.
+        let mut a10 = stream(0, 0, 10, 2);
+        let mut b8 = stream(0, 100, 8, 2);
+        a10.truncate(10);
+        b8.truncate(8);
+        let files = [a10.as_slice(), b8.as_slice()];
+        let mut budget = 100u64;
+        let mut caps = Caps::default();
+        let loose = FuzzyOptions {
+            min_distinct_tokens: 0,
+            min_unique_gram_bps: 0,
+            ..opts(5, 1, 8000)
+        };
+        assert_eq!(
+            verify_chain(
+                &files,
+                &chain(10, 8),
+                &seeds,
+                &loose,
+                &mut budget,
+                &mut caps
+            ),
+            ChainCheck::Block(FuzzyBlock {
+                original: span(0, &a10, 0),
+                copy: span(1, &b8, 0),
+                similarity_bps: 8000
+            })
+        );
+        assert_eq!(budget, 20, "the LCS still charges its cells when needed");
+
+        // Just below the ratio boundary returns Split with zero cells.
+        let b7 = stream(0, 100, 7, 2);
+        let files = [a10.as_slice(), b7.as_slice()];
+        let mut budget = 100u64;
+        assert_eq!(
+            verify_chain(
+                &files,
+                &chain(10, 7),
+                &seeds,
+                &loose,
+                &mut budget,
+                &mut caps
+            ),
+            ChainCheck::Split
+        );
+        assert_eq!(budget, 100, "ratio rejection consumes no cells");
+
+        // Quality failures return Split with zero cells.
+        let repeated = |offset: u64| -> Vec<Token> {
+            (0..100usize)
+                .map(|i| Token {
+                    hash: offset + i as u64,
+                    normalized_hash: (i % 5) as u64,
+                    line: 1 + i / 10,
+                })
+                .collect()
+        };
+        let (a, b) = (repeated(0), repeated(1_000));
+        let files = [a.as_slice(), b.as_slice()];
+        let mut budget = 100u64;
+        let quality = opts(5, 1, 0);
+        assert_eq!(
+            verify_chain(
+                &files,
+                &chain(100, 100),
+                &seeds,
+                &quality,
+                &mut budget,
+                &mut caps
+            ),
+            ChainCheck::Split
+        );
+        assert_eq!(budget, 100, "quality rejection consumes no cells");
+
+        // Exact equal spans keep the zero-cell fast path.
+        let same = stream(42, 0, 20, 4);
+        let copy = stream(42, 100, 20, 4);
+        let files = [same.as_slice(), copy.as_slice()];
+        let mut budget = 100u64;
+        assert!(matches!(
+            verify_chain(
+                &files,
+                &chain(20, 20),
+                &seeds,
+                &opts(20, 3, 8000),
+                &mut budget,
+                &mut caps
+            ),
+            ChainCheck::Block(_)
+        ));
+        assert_eq!(budget, 100, "exact equal spans consume no cells");
+    }
+
+    #[test]
+    fn ratio_precheck_split_recovers_local_blocks() {
+        let tokens = |norms: &[u64]| -> Vec<Token> {
+            norms
+                .iter()
+                .enumerate()
+                .map(|(i, &norm)| Token {
+                    hash: norm,
+                    normalized_hash: norm,
+                    line: 1 + i / 10,
+                })
+                .collect()
+        };
+        let left: Vec<u64> = (100..120).collect();
+        let right: Vec<u64> = (200..220).collect();
+        let gap_a: Vec<u64> = (300..500).collect();
+        let gap_b: Vec<u64> = vec![700, 701, 702, 703, 704];
+        let mut a_norms = left.clone();
+        a_norms.extend(&gap_a);
+        a_norms.extend(&right);
+        let mut b_norms = left.clone();
+        b_norms.extend(&gap_b);
+        b_norms.extend(&right);
+        let (a, b) = (tokens(&a_norms), tokens(&b_norms));
+        let files = [a.as_slice(), b.as_slice()];
+        let seeds = [
+            Seed {
+                fa: 0,
+                fb: 1,
+                a0: 0,
+                b0: 0,
+                len: 20,
+            },
+            Seed {
+                fa: 0,
+                fb: 1,
+                a0: 220,
+                b0: 25,
+                len: 20,
+            },
+        ];
+        let chain = Chain {
+            fa: 0,
+            fb: 1,
+            a_start: 0,
+            a_end: 240,
+            b_start: 0,
+            b_end: 45,
+            seed_start: 0,
+            seed_end: 2,
+        };
+        let opts = opts(20, 2, 8000);
+        let mut budget = 1_000u64;
+        let mut caps = Caps::default();
+        let blocks =
+            verify_chains_with_budget(&files, &[chain], &seeds, &opts, &mut budget, &mut caps);
+        assert_eq!(blocks.len(), 2, "{blocks:?}");
+        assert_eq!(
+            budget, 1_000,
+            "precheck split and exact blocks use no cells"
+        );
+        assert!(!caps.verification_cap);
+    }
+
+    #[test]
     fn edited_clone_scores_from_verified_lcs_alignment() {
         let original = stream(0, 0, 40, 1);
         let mut copy = stream(0, 100, 20, 1);
@@ -1292,19 +1786,73 @@ mod tests {
     }
 
     #[test]
-    fn candidate_pair_cap_warns() {
+    fn exploration_work_cap_warns() {
         let files: Vec<Vec<Token>> = (0u64..64)
-            .map(|f| stream(0, f * 100_000, 1_000, 10))
+            .map(|f| stream(0, f * 100_000, 2_000, 10))
             .collect();
         let refs: Vec<&[Token]> = files.iter().map(Vec::as_slice).collect();
+        let started = std::time::Instant::now();
         let out = detect_fuzzy(&refs, &no_exact(files.len()), opts(100, 5, 8000));
         assert!(
-            out.warnings
-                .iter()
-                .any(|w| w.contains("10000 candidate pairs")),
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(
+            out.warnings.iter().any(|w| {
+                w.contains("token comparisons") && w.contains(&MAX_EXPLORATION_WORK.to_string())
+            }),
             "{:?}",
             out.warnings
         );
+    }
+
+    #[test]
+    fn exploration_budget_exhaustion_discards_the_partial_seed() {
+        let a = stream(0, 0, 10, 2);
+        let b = stream(0, 100, 10, 2);
+        let files = [a.as_slice(), b.as_slice()];
+        let anchors = vec![
+            Anchor {
+                hash: 1,
+                file: 0,
+                pos: 0,
+            },
+            Anchor {
+                hash: 1,
+                file: 1,
+                pos: 0,
+            },
+        ];
+        let mask = Mask::new(&files, &no_exact(2));
+        let opts = opts(5, 1, 8000);
+        for budget in [1, 9] {
+            let mut work = WorkBudget::new(budget);
+            let mut caps = Caps::default();
+            let seeds =
+                explore_seeds_with_budget(&files, &mask, &anchors, 5, &opts, &mut caps, &mut work);
+            assert!(
+                seeds.is_empty(),
+                "budget {budget} must not emit a partial seed"
+            );
+            assert!(caps.exploration_cap, "budget {budget} must warn");
+        }
+        let mut work = WorkBudget::new(10);
+        let mut caps = Caps::default();
+        let seeds =
+            explore_seeds_with_budget(&files, &mask, &anchors, 5, &opts, &mut caps, &mut work);
+        assert_eq!(
+            seeds,
+            vec![Seed {
+                fa: 0,
+                fb: 1,
+                a0: 0,
+                b0: 0,
+                len: 10
+            }]
+        );
+        assert!(!caps.exploration_cap);
+        assert_eq!(work.remaining, 0);
     }
 
     #[test]
@@ -1320,6 +1868,23 @@ mod tests {
         assert_eq!(out.warnings, again.warnings);
         assert!(!out.blocks.is_empty());
         assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    }
+
+    fn collect_pairs(
+        anchors: &[Anchor],
+        opts: &FuzzyOptions,
+        limit: usize,
+    ) -> Vec<(usize, usize, usize, usize)> {
+        let mut pairs = Vec::new();
+        visit_candidate_pairs(anchors, 5, opts, &mut |first, second| {
+            pairs.push((first.file, first.pos, second.file, second.pos));
+            if pairs.len() == limit {
+                Visit::Stop
+            } else {
+                Visit::Continue
+            }
+        });
+        pairs
     }
 
     #[test]
@@ -1344,18 +1909,10 @@ mod tests {
             file: 1,
             pos: 7,
         });
-        let mut caps = Caps::default();
-        let pairs = candidate_pairs(&anchors, 5, &opts(100, 10, 8000), &mut caps);
-        assert!(caps.candidate_cap, "the hostile fixture hits the pair cap");
-        assert_eq!(pairs.len(), MAX_CANDIDATE_PAIRS);
+        let pairs = collect_pairs(&anchors, &opts(100, 10, 8000), 1);
         assert_eq!(
-            pairs[0],
-            Candidate {
-                fa: 0,
-                pa: 5,
-                fb: 1,
-                pb: 7
-            },
+            pairs,
+            vec![(0, 5, 1, 7)],
             "the rare high-hash group is paired before common low-hash groups"
         );
 
@@ -1367,10 +1924,8 @@ mod tests {
                 pos: 0,
             });
         }
-        let mut caps = Caps::default();
-        let pairs = candidate_pairs(&group, 5, &opts(100, 10, 8000), &mut caps);
+        let pairs = collect_pairs(&group, &opts(100, 10, 8000), usize::MAX);
         assert_eq!(pairs.len(), 63, "large groups pair with their leader only");
-        assert!(!caps.candidate_cap);
 
         let huge: Vec<Anchor> = (0..80usize)
             .map(|file| Anchor {
@@ -1379,10 +1934,8 @@ mod tests {
                 pos: 0,
             })
             .collect();
-        let mut caps = Caps::default();
-        let pairs = candidate_pairs(&huge, 5, &opts(100, 10, 8000), &mut caps);
+        let pairs = collect_pairs(&huge, &opts(100, 10, 8000), usize::MAX);
         assert_eq!(pairs.len(), 63, "a group is sampled to 64 occurrences");
-        assert!(!caps.candidate_cap);
 
         let same_file = vec![
             Anchor {
@@ -1396,18 +1949,16 @@ mod tests {
                 pos: 10,
             },
         ];
-        let mut caps = Caps::default();
         assert!(
-            candidate_pairs(&same_file, 5, &opts(100, 10, 8000), &mut caps).is_empty(),
+            collect_pairs(&same_file, &opts(100, 10, 8000), usize::MAX).is_empty(),
             "same-file pairs are skipped by default"
         );
         let with_same_file = FuzzyOptions {
             same_file: true,
             ..opts(100, 10, 8000)
         };
-        let mut caps = Caps::default();
         assert_eq!(
-            candidate_pairs(&same_file, 5, &with_same_file, &mut caps).len(),
+            collect_pairs(&same_file, &with_same_file, usize::MAX).len(),
             1
         );
     }
@@ -1482,8 +2033,115 @@ mod tests {
         assert_eq!(out.blocks[0].similarity_bps, 10_000);
     }
 
+    fn reference_verify_chain(
+        files: &[&[Token]],
+        chain: &Chain,
+        opts: &FuzzyOptions,
+        budget: &mut u64,
+        caps: &mut Caps,
+    ) -> ChainCheck {
+        let Some((ta, tb)) = file_pair(files, chain) else {
+            return ChainCheck::Rejected;
+        };
+        let (Some(a), Some(b)) = (
+            ta.get(chain.a_start..chain.a_end),
+            tb.get(chain.b_start..chain.b_end),
+        ) else {
+            return ChainCheck::Rejected;
+        };
+        if a.len().min(b.len()) < opts.min_tokens {
+            return ChainCheck::Rejected;
+        }
+        let Some(matched) = verified_matches(a, b, budget, caps) else {
+            return ChainCheck::Budget;
+        };
+        check_block(chain, a, b, matched, opts)
+    }
+
     proptest! {
         #![proptest_config(crate::test_support::proptest_config(128))]
+
+        #[test]
+        fn pre_lcs_verification_matches_unoptimized_reference(
+            prefix in prop::collection::vec(0u64..6, 0..=20),
+            tail_a in prop::collection::vec(0u64..6, 0..=25),
+            tail_b in prop::collection::vec(0u64..6, 0..=25),
+            per_line_a in 1usize..=4,
+            per_line_b in 1usize..=4,
+            seed_len in 0usize..=20,
+            min_tokens in 0usize..=10,
+            min_lines in 1usize..=4,
+            min_bps in 0u32..=10_000,
+            min_distinct in 0usize..=8,
+            min_unique in prop_oneof![Just(0u32), Just(3_000), Just(5_000)],
+        ) {
+            let build = |tail: &[u64], per_line: usize| -> Vec<Token> {
+                prefix
+                    .iter()
+                    .chain(tail)
+                    .enumerate()
+                    .map(|(i, &norm)| Token {
+                        hash: norm,
+                        normalized_hash: norm,
+                        line: 1 + i / per_line,
+                    })
+                    .collect()
+            };
+            let a = build(&tail_a, per_line_a);
+            let b = build(&tail_b, per_line_b);
+            let files = [a.as_slice(), b.as_slice()];
+            let seed_len = seed_len.min(prefix.len());
+            let seeds: Vec<Seed> = if seed_len > 0 {
+                vec![Seed {
+                    fa: 0,
+                    fb: 1,
+                    a0: 0,
+                    b0: 0,
+                    len: seed_len,
+                }]
+            } else {
+                Vec::new()
+            };
+            let chain = Chain {
+                fa: 0,
+                fb: 1,
+                a_start: 0,
+                a_end: a.len(),
+                b_start: 0,
+                b_end: b.len(),
+                seed_start: 0,
+                seed_end: seeds.len(),
+            };
+            let opts = FuzzyOptions {
+                min_tokens,
+                min_lines,
+                min_similarity_bps: min_bps,
+                same_file: false,
+                min_distinct_tokens: min_distinct,
+                min_unique_gram_bps: min_unique,
+            };
+            let mut reference_budget = 20_000u64;
+            let mut actual_budget = 20_000u64;
+            let mut reference_caps = Caps::default();
+            let mut actual_caps = Caps::default();
+            let expected = reference_verify_chain(
+                &files,
+                &chain,
+                &opts,
+                &mut reference_budget,
+                &mut reference_caps,
+            );
+            let actual = verify_chain(
+                &files,
+                &chain,
+                &seeds,
+                &opts,
+                &mut actual_budget,
+                &mut actual_caps,
+            );
+            prop_assert_eq!(&actual, &expected);
+            prop_assert!(actual_budget >= reference_budget);
+        }
 
         #[test]
         fn blocks_meet_thresholds_and_are_deterministic(
