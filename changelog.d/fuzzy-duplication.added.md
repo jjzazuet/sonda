@@ -10,4 +10,6 @@
   `[scan] generated_markers` adds custom generated-file notices without
   changing built-in behavior. Disabled by default with byte-identical
   reports and unchanged exact duplication; the token cache format is
-  bumped for normalized token hashes.
+  bumped for normalized token hashes. `min_lines` applies to both original
+  and copy spans for fuzzy blocks, and caps/recall/chaining limits are
+  documented.

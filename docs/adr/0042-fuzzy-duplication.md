@@ -55,7 +55,9 @@ min_unique_gram_bps = 3000
   runtime 29→19) while keeping renamed-identifier/literal-changed copies;
   `0` for `min_unique_gram_bps` disables the gram check.
 - Unknown keys and invalid values are configuration errors. `min_tokens` and
-  `min_lines` are inherited from `[duplication]`.
+  `min_lines` are inherited from `[duplication]`. For fuzzy blocks, both the
+  original and the copy span must meet `min_lines`; exact duplication keeps
+  its copy-only check so its results and reports do not change.
 - `scan.generated_markers` (under `[scan]`) adds case-insensitive literal
   markers to the built-in generated-file notices without replacing them.
   This lets projects skip generators whose headers lack `@generated`,
@@ -135,7 +137,11 @@ The pass is deterministic and capped:
    chain is rejected for similarity or quality and has a gap on both sides,
    verification splits it at its widest divergent gap and retries the
    pieces; one-sided gaps are edits scored by the alignment, not split. This
-   keeps a distant chained seed from hiding a strong local block.
+   keeps a distant chained seed from hiding a strong local block. Chaining is
+   greedy: `chain_seeds` closes the current chain when the next seed does not
+   continue it instead of skipping that seed or looking ahead, so repetitive
+   code with seeds on other diagonals can fragment a clone. `split_chain`
+   only handles overlong chains; it does not repair greedy fragmentation.
 5. **Alignment verification.** A chain is verified with the normalized-token
    LCS of its two spans (exact equal spans take the linear fast path).
    Alignment cells are bounded by `MAX_VERIFICATION_CELLS = 10_000_000`
@@ -146,16 +152,25 @@ The pass is deterministic and capped:
    ```
 
    using integer division, in `0..=10000`. A block must also have
-   `matched >= min_tokens` and the copy span at least `min_lines` lines,
-   `similarity_bps >= min_similarity_bps`, at least `min_distinct_tokens`
-   distinct normalized tokens, and at least `min_unique_gram_bps` unique
-   normalized 5-grams per span.
-6. **Disjoint output.** Verified blocks are sorted by copy span (then
-   original span and score); overlapping copy spans are dropped, mirroring
-   the exact detector's disjoint-copy rule.
+   `matched >= min_tokens`, both the original and copy spans at least
+   `min_lines` lines, `similarity_bps >= min_similarity_bps`, at least
+   `min_distinct_tokens` distinct normalized tokens, and at least
+   `min_unique_gram_bps` unique normalized 5-grams per span.
+   With the default `k = 5`, `w = 20`, an anchor requires a run of
+   `k + w - 1 = 24` consecutive equal normalized tokens. A clone around 80%
+   similar with an edit about every 5 tokens may therefore share no anchor
+   and be missed; raising `min_similarity_bps` does not recover missing
+   anchors, it only rejects more verified blocks.
+6. **Disjoint output.** Verified blocks are sorted by copy file, copy start
+   token, similarity descending, longer copy span descending, then original
+   file/start/end token as deterministic tie-breaks; overlapping copy spans
+   are dropped, mirroring the exact detector's disjoint-copy rule.
 7. **Caps.** Only real result-truncation budgets emit deterministic warnings:
    the candidate-pair cap, the block-size cap and the verification-cell cap.
-   No cap depends on thread timing or `HashMap` order.
+   No cap depends on thread timing or `HashMap` order. Caps are global to the
+   scan, so capped output is partial: pair generation favors rare anchors
+   and then anchor hash/file/position order, and chains are verified in
+   file-index order, so later files can get nothing once a cap is reached.
 
 ### Report, text and SARIF
 
@@ -213,7 +228,12 @@ these changes.
   these bounds keep work near-linear and deterministic on hostile or
   repetitive input.
 - Each cached token grows from 12 to 20 bytes, a modest increase in cache
-  size for the normalized hash.
+  size for the normalized hash; measured disabled-path memory, cache and
+  hydration costs are in [docs/performance.md](../performance.md#disabled-fuzzy-path-token-and-cache-cost).
+- Known limitation: `span()` uses each token's start line, so a multi-line
+  token (block string or comment) at the end of a span can understate
+  `end_line`. Fixing it would require carrying end lines through `Token`, the
+  cache and the worker protocol, which this change does not alter.
 - No new dependency is added; the LCS and winnowing logic are small pure
   functions over slices.
 

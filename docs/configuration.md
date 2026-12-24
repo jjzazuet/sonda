@@ -101,8 +101,9 @@ near copies with renamed identifiers or changed literal values:
   `"identifiers"`, `"literals"` and `"none"` restrict normalization.
 - `min_similarity_bps` is the minimum verified normalized-token LCS ratio,
   in basis points (`0..=10000`); entries report both the canonical integer
-  `similarity_bps` and the derived `similarity_percent`. `min_tokens` and
-  `min_lines` apply too.
+  `similarity_bps` and the derived `similarity_percent`. `min_tokens` applies
+  to both spans, and `min_lines` must be met by both original and copy spans
+  (exact duplication still checks only the copy span, unchanged).
 - `same_file` defaults to `false`, reporting cross-file copies only. Set it
   to `true` to also find non-overlapping near copies within one file. Exact
   duplication still reports same-file exact copies either way.
@@ -121,7 +122,17 @@ near copies with renamed identifiers or changed literal values:
 - Anchor groups are visited rare first; large groups pair with a leader and
   groups over 64 occurrences are sampled deterministically (not reported as
   a warning). Only the candidate-pair cap, 2,000-token block cap and
-  verification-cell cap add a diagnostic warning.
+  verification-cell cap add a diagnostic warning. These caps are global to
+  the scan, so capped output is partial: it favors rare anchors and earlier
+  file/position order, and later files can get nothing.
+- Recall limit: with the default `k = 5`, `w = 20`, an anchor needs about 24
+  consecutive equal normalized tokens. An ~80%-similar clone with an edit
+  every ~5 tokens may share no anchor and be missed; raising
+  `min_similarity_bps` does not recover missing anchors.
+- Chaining is greedy: a seed that does not continue the current chain closes
+  it and starts another, which can fragment a clone in repetitive code.
+  `split_chain` only handles overlong chains, not greedy fragmentation.
+  ADR-0042 also notes the trailing multi-line token `end_line` limitation.
 
 When fuzzy detection is disabled, reports are byte-identical to before: no
 `fuzzy_duplications`, no fuzzy metric keys, and a gate condition on a fuzzy

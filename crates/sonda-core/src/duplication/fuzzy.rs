@@ -8,6 +8,7 @@
 
 use super::{Duplication, Span};
 use crate::analysis::Token;
+use std::cmp::Reverse;
 use std::collections::{BTreeSet, VecDeque};
 
 const MAX_ANCHOR_SAMPLE: usize = 64;
@@ -658,19 +659,32 @@ fn verify_chains(
     opts: &FuzzyOptions,
     caps: &mut Caps,
 ) -> Vec<FuzzyBlock> {
-    let mut blocks = Vec::new();
     let mut budget = MAX_VERIFICATION_CELLS;
+    verify_chains_with_budget(files, chains, seeds, opts, &mut budget, caps)
+}
+
+fn verify_chains_with_budget(
+    files: &[&[Token]],
+    chains: &[Chain],
+    seeds: &[Seed],
+    opts: &FuzzyOptions,
+    budget: &mut u64,
+    caps: &mut Caps,
+) -> Vec<FuzzyBlock> {
+    let mut blocks = Vec::new();
     for &chain in chains {
-        if !verify_chain_with_splits(files, chain, seeds, opts, &mut budget, caps, &mut blocks) {
-            break;
-        }
+        // A chain too large for the remaining budget is skipped; the budget
+        // stays exhausted for the pass, but a later smaller chain can still
+        // fit and verify.
+        verify_chain_with_splits(files, chain, seeds, opts, budget, caps, &mut blocks);
     }
     blocks
 }
 
 /// Verify a chain; if it is rejected for similarity or quality, split it at
 /// its widest seed gap and retry the pieces. One far-away seed chained across
-/// a large gap must not hide a strong local block.
+/// a large gap must not hide a strong local block. When the chain runs out of
+/// verification budget, stop verifying it without consuming any cell budget.
 fn verify_chain_with_splits(
     files: &[&[Token]],
     chain: Chain,
@@ -679,7 +693,7 @@ fn verify_chain_with_splits(
     budget: &mut u64,
     caps: &mut Caps,
     blocks: &mut Vec<FuzzyBlock>,
-) -> bool {
+) {
     let mut pending = vec![chain];
     while let Some(chain) = pending.pop() {
         match verify_chain(files, &chain, opts, budget, caps) {
@@ -691,10 +705,9 @@ fn verify_chain_with_splits(
                     pending.push(left);
                 }
             }
-            ChainCheck::Budget => return false,
+            ChainCheck::Budget => return,
         }
     }
-    true
 }
 
 /// Split a chain only at a gap present on both sides: a one-sided gap is
@@ -809,7 +822,10 @@ fn check_block(
     }
     let original = span(chain.fa, a, chain.a_start);
     let copy = span(chain.fb, b, chain.b_start);
-    if matched < opts.min_tokens || copy.end_line - copy.start_line + 1 < opts.min_lines {
+    if matched < opts.min_tokens
+        || original.end_line - original.start_line + 1 < opts.min_lines
+        || copy.end_line - copy.start_line + 1 < opts.min_lines
+    {
         return ChainCheck::Rejected;
     }
     let similarity_bps = ((matched as u64 * 10_000) / max_len as u64) as u32;
@@ -911,15 +927,26 @@ fn disjoint_blocks(files: usize, mut blocks: Vec<FuzzyBlock>) -> Vec<FuzzyBlock>
     accepted
 }
 
-fn block_key(block: &FuzzyBlock) -> (usize, usize, usize, usize, usize, usize, u32) {
+fn block_key(
+    block: &FuzzyBlock,
+) -> (
+    usize,
+    usize,
+    Reverse<u32>,
+    Reverse<usize>,
+    usize,
+    usize,
+    usize,
+) {
+    let copy_len = block.copy.end_token.saturating_sub(block.copy.start_token);
     (
         block.copy.file,
         block.copy.start_token,
-        block.copy.end_token,
+        Reverse(block.similarity_bps),
+        Reverse(copy_len),
         block.original.file,
         block.original.start_token,
         block.original.end_token,
-        block.similarity_bps,
     )
 }
 
@@ -1013,6 +1040,124 @@ mod tests {
                 .blocks
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn enforces_min_lines_on_original_and_copy_spans() {
+        let exact = no_exact(2);
+        // Original has 4 lines, copy has 10: both must reach min_lines.
+        let short_original = stream(0, 0, 20, 5);
+        let long_copy = stream(0, 100, 20, 2);
+        assert!(
+            detect_fuzzy(&[&short_original, &long_copy], &exact, opts(20, 5, 8000))
+                .blocks
+                .is_empty()
+        );
+        assert_eq!(
+            detect_fuzzy(&[&short_original, &long_copy], &exact, opts(20, 4, 8000))
+                .blocks
+                .len(),
+            1
+        );
+        // Reverse: original has 10 lines, copy has 4.
+        let long_original = stream(0, 0, 20, 2);
+        let short_copy = stream(0, 100, 20, 5);
+        assert!(
+            detect_fuzzy(&[&long_original, &short_copy], &exact, opts(20, 5, 8000))
+                .blocks
+                .is_empty()
+        );
+        assert_eq!(
+            detect_fuzzy(&[&long_original, &short_copy], &exact, opts(20, 4, 8000))
+                .blocks
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn disjoint_blocks_prefers_similarity_then_longer_copy() {
+        let span = |file, start_line, end_line, start_token, end_token| Span {
+            file,
+            start_line,
+            end_line,
+            start_token,
+            end_token,
+        };
+        let block = |original, copy, similarity_bps| FuzzyBlock {
+            original,
+            copy,
+            similarity_bps,
+        };
+        // Same copy start and score: the longer copy span wins.
+        let shorter = block(span(0, 1, 10, 0, 10), span(1, 1, 10, 0, 10), 9_000);
+        let longer = block(span(0, 1, 20, 0, 20), span(1, 1, 20, 0, 20), 9_000);
+        let out = disjoint_blocks(2, vec![shorter, longer]);
+        assert_eq!(out, vec![longer]);
+
+        // Same copy start: higher similarity wins before a longer copy span.
+        let similar_short = block(span(0, 1, 5, 0, 5), span(1, 1, 5, 0, 5), 9_500);
+        let less_similar_long = block(span(0, 1, 20, 0, 20), span(1, 1, 20, 0, 20), 9_000);
+        let out = disjoint_blocks(2, vec![less_similar_long, similar_short]);
+        assert_eq!(out, vec![similar_short]);
+
+        // Full ties use the original span as a deterministic tie-break.
+        let earlier_original = block(span(0, 1, 5, 0, 5), span(1, 1, 5, 10, 15), 9_000);
+        let later_original = block(span(2, 1, 5, 0, 5), span(1, 1, 5, 10, 15), 9_000);
+        let out = disjoint_blocks(3, vec![later_original, earlier_original]);
+        assert_eq!(out, vec![earlier_original]);
+    }
+
+    #[test]
+    fn budget_exhausted_chain_skips_only_itself() {
+        let pair = |base: u64, len: usize| -> (Vec<Token>, Vec<Token>) {
+            let make = |last_norm: u64, exact_base: u64| -> Vec<Token> {
+                (0..len)
+                    .map(|i| Token {
+                        hash: exact_base + i as u64,
+                        normalized_hash: if i + 1 == len {
+                            last_norm
+                        } else {
+                            base + i as u64
+                        },
+                        line: 1 + i / 4,
+                    })
+                    .collect()
+            };
+            (make(base + len as u64 - 1, 0), make(9_999, 10_000))
+        };
+        let (big_original, big_copy) = pair(0, 20);
+        let (small_original, small_copy) = pair(1_000, 5);
+        let files = [
+            big_original.as_slice(),
+            big_copy.as_slice(),
+            small_original.as_slice(),
+            small_copy.as_slice(),
+        ];
+        let chain = |fa, fb, len| Chain {
+            fa,
+            fb,
+            a_start: 0,
+            a_end: len,
+            b_start: 0,
+            b_end: len,
+            seed_start: 0,
+            seed_end: 1,
+        };
+        let chains = vec![chain(0, 1, 20), chain(2, 3, 5)];
+        let mut caps = Caps::default();
+        let mut budget = 100u64;
+        let loose = FuzzyOptions {
+            min_distinct_tokens: 0,
+            min_unique_gram_bps: 0,
+            ..opts(1, 1, 0)
+        };
+        let blocks =
+            verify_chains_with_budget(&files, &chains, &[], &loose, &mut budget, &mut caps);
+        assert_eq!(blocks.len(), 1, "the smaller chain still verifies");
+        assert_eq!(blocks[0].copy.file, 3);
+        assert!(caps.verification_cap, "the skipped chain warns");
+        assert_eq!(budget, 75, "only verified alignment cells are charged");
     }
 
     #[test]
@@ -1382,6 +1527,8 @@ mod tests {
             for block in &out.blocks {
                 prop_assert!(block.similarity_bps <= 10_000);
                 prop_assert!(block.similarity_bps >= min_bps);
+                prop_assert!(block.original.end_line >= block.original.start_line);
+                prop_assert!(block.original.end_line - block.original.start_line + 1 >= min_lines);
                 prop_assert!(block.copy.end_line >= block.copy.start_line);
                 prop_assert!(block.copy.end_line - block.copy.start_line + 1 >= min_lines);
                 prop_assert!(block.original.end_token <= refs[block.original.file].len());
