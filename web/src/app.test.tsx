@@ -4,11 +4,22 @@ import { MemoryRouter } from 'react-router'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiProvider } from '@/api/ApiProvider'
 import { createMockApi, MOCK_MANIFEST_STATE, MOCK_PASSWORD } from '@/api/mock'
-import type { SondaApi, SourceRange } from '@/api/types'
+import type { FuzzyDuplication, SondaApi, SourceRange } from '@/api/types'
 import { AppRoutes } from '@/App'
 import { SessionGate } from '@/components/shell/SessionGate'
 import { PipMeter } from '@/components/sonda/meters'
 import { GateStatus } from '@/components/sonda/status'
+
+function withFuzzyEntries(entries: FuzzyDuplication[], base: SondaApi = createMockApi(0)): SondaApi {
+  const analysis = base.analysis
+  return {
+    ...base,
+    analysis: async (id) => {
+      const detail = await analysis(id)
+      return { ...detail, fuzzyDuplications: entries }
+    },
+  }
+}
 
 function renderAt(path: string, api: SondaApi = createMockApi(0)) {
   return render(
@@ -781,6 +792,41 @@ describe('Fuzzy near-duplicates', () => {
     expect(screen.queryByRole('region', { name: /Fuzzy near-duplicates/ })).not.toBeInTheDocument()
     const [oldMeasures] = screen.getAllByRole('region', { name: 'Measures' })
     expect(within(oldMeasures).queryByText('Fuzzy duplication')).not.toBeInTheDocument()
+  })
+
+  it('shows the first 50 groups and first 50 copies in a group until expanded', async () => {
+    const user = userEvent.setup()
+    const entry = (originalPath: string, copyPath: string): FuzzyDuplication => ({
+      level: 'warning',
+      original: { path: originalPath, startLine: 1, endLine: 10 },
+      copy: { path: copyPath, startLine: 1, endLine: 10 },
+      similarityBps: 9000,
+      similarityPercent: 90,
+    })
+    const giantGroup = Array.from({ length: 60 }, (_, i) => entry('src/Giant.java', `src/GiantCopy${i}.java`))
+    const otherGroups = Array.from({ length: 59 }, (_, i) => entry(`src/Original${i}.java`, `src/OtherCopy${i}.java`))
+    renderAt('/analyses/913', withFuzzyEntries([...giantGroup, ...otherGroups]))
+    const card = await screen.findByRole('region', { name: /Fuzzy near-duplicates/ })
+    // Headers keep the true totals, not the visible slice.
+    expect(within(card).getByRole('heading', { level: 2 })).toHaveTextContent(/Fuzzy near-duplicates\s*119/)
+    expect(within(card).getByText('60 copies · 90.0% similar')).toBeInTheDocument()
+    // 50 groups (the giant group plus 49 single-copy groups), with the giant group capped at 50 copies.
+    expect(within(card).getAllByText('Original')).toHaveLength(50)
+    expect(within(card).getAllByRole('button', { name: 'Show code' })).toHaveLength(50 + 49)
+    expect(within(card).queryByText('src/Original58.java')).not.toBeInTheDocument()
+
+    await user.click(within(card).getByRole('button', { name: 'Show all 60 copies' }))
+    expect(within(card).getAllByRole('button', { name: 'Show code' })).toHaveLength(60 + 49)
+    await user.click(within(card).getAllByRole('button', { name: 'Show fewer' })[0])
+    expect(within(card).getAllByRole('button', { name: 'Show code' })).toHaveLength(50 + 49)
+
+    await user.click(within(card).getByRole('button', { name: 'Show all 60 groups' }))
+    expect(within(card).getAllByText('Original')).toHaveLength(60)
+    expect(within(card).getByText('src/Original58.java')).toBeInTheDocument()
+    // The giant group stays capped while its own control is collapsed.
+    expect(within(card).getAllByRole('button', { name: 'Show code' })).toHaveLength(50 + 59)
+    await user.click(within(card).getByRole('button', { name: 'Show fewer' }))
+    expect(within(card).getAllByText('Original')).toHaveLength(50)
   })
 
   it('opens a drawer with both sides’ highlighted source and closes it', async () => {

@@ -230,6 +230,9 @@ function Measures({ a }: Readonly<{ a: AnalysisDetail }>) {
 
 type FuzzyGroup = { original: FuzzyLocation; copies: FuzzyDuplication[] }
 
+/** First groups/copies shown before the "Show all" controls; 10k entries must not render at once. */
+const FUZZY_SHOW_LIMIT = 50
+
 /** Copies sharing the exact same original span, in first-occurrence order. */
 function groupFuzzyDuplications(entries: FuzzyDuplication[]): FuzzyGroup[] {
   const groups: FuzzyGroup[] = []
@@ -257,9 +260,11 @@ function fuzzyGroupSummary(copies: FuzzyDuplication[]): string {
 /** Advisory fuzzy near-duplicate warnings (ADR-0042, ADR-0043), kept apart from exact duplication. */
 function FuzzyDuplications({ a }: Readonly<{ a: AnalysisDetail }>) {
   const [open, setOpen] = useState<FuzzyDuplication | null>(null)
+  const [showAll, setShowAll] = useState(false)
   const entries = a.fuzzyDuplications ?? []
   if (entries.length === 0) return null
   const groups = groupFuzzyDuplications(entries)
+  const visibleGroups = showAll ? groups : groups.slice(0, FUZZY_SHOW_LIMIT)
   return (
     <>
       <Card
@@ -277,35 +282,61 @@ function FuzzyDuplications({ a }: Readonly<{ a: AnalysisDetail }>) {
           replaced), not necessarily byte-for-byte identical.
         </p>
         <ul className="m-0 list-none p-0">
-          {groups.map((g) => (
-            <li
+          {visibleGroups.map((g) => (
+            <FuzzyGroupItem
               key={JSON.stringify([g.original.path, g.original.startLine, g.original.endLine])}
-              className="flex flex-col gap-2 border-t border-line px-5 py-3 text-[13px]"
-            >
-              <div className="flex flex-wrap items-start justify-between gap-2">
-                <FuzzyLocationLine kind="Original" loc={g.original} />
-                <span className="text-xs text-fg-muted">{fuzzyGroupSummary(g.copies)}</span>
-              </div>
-              <ul className="m-0 flex list-none flex-col gap-2 border-l border-line pl-3">
-                {g.copies.map((d, i) => (
-                  <li
-                    key={`${d.copy.path}:${d.copy.startLine}:${d.copy.endLine}:${i}`}
-                    className="grid grid-cols-1 items-start gap-2 min-[900px]:grid-cols-[minmax(0,1fr)_auto]"
-                  >
-                    <div className="flex min-w-0 flex-col gap-1">
-                      <span className="text-[12.5px] font-semibold text-warn">{d.similarityPercent.toFixed(1)}% similar · advisory</span>
-                      <FuzzyLocationLine kind="Copy" loc={d.copy} />
-                    </div>
-                    <Button onClick={() => setOpen(d)}>Show code</Button>
-                  </li>
-                ))}
-              </ul>
-            </li>
+              group={g}
+              onOpen={setOpen}
+            />
           ))}
         </ul>
+        {groups.length > FUZZY_SHOW_LIMIT && (
+          <div className="border-t border-line px-5 py-3">
+            <Button onClick={() => setShowAll((value) => !value)}>
+              {showAll ? 'Show fewer' : `Show all ${groups.length} groups`}
+            </Button>
+          </div>
+        )}
       </Card>
       {open && <FuzzyCodeDrawer analysisId={a.id} entry={open} onClose={() => setOpen(null)} />}
     </>
+  )
+}
+
+function FuzzyGroupItem({
+  group,
+  onOpen,
+}: Readonly<{ group: FuzzyGroup; onOpen: (entry: FuzzyDuplication) => void }>) {
+  const [showAllCopies, setShowAllCopies] = useState(false)
+  const copies = showAllCopies ? group.copies : group.copies.slice(0, FUZZY_SHOW_LIMIT)
+  return (
+    <li className="flex flex-col gap-2 border-t border-line px-5 py-3 text-[13px]">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <FuzzyLocationLine kind="Original" loc={group.original} />
+        <span className="text-xs text-fg-muted">{fuzzyGroupSummary(group.copies)}</span>
+      </div>
+      <ul className="m-0 flex list-none flex-col gap-2 border-l border-line pl-3">
+        {copies.map((d, i) => (
+          <li
+            key={`${d.copy.path}:${d.copy.startLine}:${d.copy.endLine}:${i}`}
+            className="grid grid-cols-1 items-start gap-2 min-[900px]:grid-cols-[minmax(0,1fr)_auto]"
+          >
+            <div className="flex min-w-0 flex-col gap-1">
+              <span className="text-[12.5px] font-semibold text-warn">{d.similarityPercent.toFixed(1)}% similar · advisory</span>
+              <FuzzyLocationLine kind="Copy" loc={d.copy} />
+            </div>
+            <Button onClick={() => onOpen(d)}>Show code</Button>
+          </li>
+        ))}
+      </ul>
+      {group.copies.length > FUZZY_SHOW_LIMIT && (
+        <div>
+          <Button onClick={() => setShowAllCopies((value) => !value)}>
+            {showAllCopies ? 'Show fewer' : `Show all ${group.copies.length} copies`}
+          </Button>
+        </div>
+      )}
+    </li>
   )
 }
 
